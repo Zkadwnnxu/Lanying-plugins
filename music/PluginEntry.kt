@@ -39,9 +39,16 @@ class PluginEntry : MobileExtension {
     private var session: MusicSession? = null
     private fun music(context: Context) = session ?: MusicSession(context.applicationContext).also { session = it }
 
+    @Composable
+    private fun musicWithPreset(): MusicSession {
+        val player = music(LocalContext.current)
+        LaunchedEffect(player) { player.importPreset() }
+        return player
+    }
+
     override fun register(registry: ExtensionRegistry) {
         registry.navTab(NavTab("music.main", "音乐", Icons.Outlined.MusicNote, Icons.Rounded.MusicNote, 45) {
-            MusicPage(music(LocalContext.current))
+            MusicPage(musicWithPreset())
         }.apply { hideNavigation = { true } })
         registry.settingsEntry(SettingsEntry(
             id = "music.sources", group = "内容源", title = "音乐配置",
@@ -50,7 +57,7 @@ class PluginEntry : MobileExtension {
             onClick = { it.openPage("music.sources") }
         ))
         registry.page(ExtensionPage("music.sources", wallpaper = false) { back ->
-            val s = music(LocalContext.current)
+            val s = musicWithPreset()
             Surface(Modifier.fillMaxSize()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                     Column(Modifier.statusBarsPadding().navigationBarsPadding().imePadding()
