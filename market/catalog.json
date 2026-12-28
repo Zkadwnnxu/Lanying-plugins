@@ -106,7 +106,7 @@
       "id": "music",
       "name": "音乐",
       "kind": "plugin",
-      "description": "本地音频、播放队列与进度控制",
+      "description": "本地曲库、在线歌单、收藏、最近播放和迷你播放器",
       "category": "extension",
       "versions": []
     }
