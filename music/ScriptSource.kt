@@ -1,0 +1,317 @@
+package com.github.tvbox.osc.mobile.ext.music
+
+import android.content.Context
+import android.util.Base64
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.InputStream
+import kotlin.coroutines.resume
+
+internal data class ScriptInfo(val version: String, val platforms: List<String>, val active: String) {
+    fun json() = JSONObject().put("version", version).put("platforms", JSONArray(platforms)).put("active", active)
+    val platformName get() = platformLabel(active)
+}
+
+internal fun platformLabel(id: String) = when (id) {
+    "tx" -> "QQ音乐"
+    "wy" -> "网易云音乐"
+    "kw" -> "酷我音乐"
+    "kg" -> "酷狗音乐"
+    "mg" -> "咪咕音乐"
+    else -> id
+}
+
+internal fun scriptInfo(data: JSONObject): ScriptInfo {
+    val list = data.getJSONArray("platforms")
+    val ids = List(list.length()) { list.getString(it) }.distinct()
+    require(ids.size in 1..24 && ids.all { it.matches(Regex("[a-zA-Z0-9_-]{1,24}")) })
+    return ScriptInfo(data.getString("version"), ids, data.optString("active").takeIf { it in ids } ?: ids.first())
+}
+
+// A single resolution may contact several services. Do not attribute a
+// secondary request's refusal to the entire operation or print raw URLs.
+internal class ResolutionFailures {
+    private val reasons = linkedSetOf<String>()
+
+    fun connection(error: Exception) {
+        reasons += when (error) {
+            is javax.net.ssl.SSLPeerUnverifiedException -> "服务器证书与域名不匹配"
+            is javax.net.ssl.SSLException -> "安全连接失败"
+            is java.net.UnknownHostException -> "域名解析失败或地址受限"
+            is java.net.SocketTimeoutException -> "连接超时"
+            is IllegalArgumentException -> "请求地址或格式受限"
+            else -> "网络请求失败"
+        }
+    }
+
+    fun response(status: Int, body: String) {
+        if (status !in 200..299) {
+            reasons += "HTTP $status"
+            return
+        }
+        if (!body.trimStart().startsWith("{")) return
+        val code = try { JSONObject(body).optInt("code") } catch (_: org.json.JSONException) { return }
+        if (code in 400..599) reasons += "业务码 $code"
+    }
+
+    fun message(): String {
+        val detail = reasons.take(4).joinToString("、")
+        return if (detail.isEmpty()) "音源未返回地址，请检查曲目授权或切换音源。"
+        else "音源未返回地址。请求过程中出现$detail。请检查音源或切换音源。"
+    }
+}
+
+internal class SourceLimited(val seconds: Long) : Exception()
+
+internal fun retryDelaySeconds(reply: JSONObject): Long {
+    val status = reply.optInt("statusCode")
+    if (status != 429) {
+        val body = reply.optString("body")
+        if (!body.contains("请求频率过高")) return 0
+        val message = try { JSONObject(body).optString("msg") } catch (_: org.json.JSONException) { return 0 }
+        if (!message.contains("请求频率过高")) return 0
+    }
+    val retry = reply.optJSONObject("headers")?.optString("retry-after").orEmpty().trim()
+    retry.toLongOrNull()?.takeIf { it > 0 }?.let { return it.coerceAtMost(86400L) }
+    if (retry.isNotEmpty()) {
+        try {
+            val until = java.time.ZonedDateTime.parse(retry, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
+            val ms = until.toInstant().toEpochMilli() - System.currentTimeMillis()
+            if (ms > 0) return ((ms + 999) / 1000).coerceAtMost(86400L)
+        } catch (_: java.time.format.DateTimeParseException) { /* Missing or invalid delay. */ }
+    }
+    return 60
+}
+
+internal class ResolutionWindow {
+    private val deadlines = mutableMapOf<String, Long>()
+    fun limit(source: String, seconds: Long, now: Long) { deadlines[source] = now + seconds * 1000 }
+    fun remaining(source: String, now: Long): Long {
+        val delta = (deadlines[source] ?: return 0L) - now
+        if (delta <= 0) deadlines.remove(source)
+        return (delta.coerceAtLeast(0) + 999) / 1000
+    }
+
+    fun duplicate(source: String?, url: String?, next: String?, target: String, loading: Boolean) =
+        loading && source != null && source == next && url == target
+}
+
+internal class ScriptImportError(message: String) : IllegalArgumentException(message)
+
+private fun metadata(text: String): JSONObject {
+    fun tag(key: String) = Regex("""(?m)^\s*(?:\*|//)?\s*@${key}[ \t]+([^\r\n*]{1,64})""")
+        .find(text.take(4096))?.groupValues?.get(1)?.trim().orEmpty()
+    val name = tag("name")
+    if (name.isBlank() || name.length > 40) throw ScriptImportError("脚本缺少有效的 @name 名称。")
+    val version = tag("version").ifEmpty { "未知" }
+    return JSONObject().put("name", name).put("version", version)
+        .put("author", tag("author")).put("description", tag("description")).put("homepage", tag("homepage"))
+}
+
+internal fun scriptSource(text: String, platforms: String, link: String? = null): MusicSource {
+    val meta = metadata(text)
+    val name = meta.getString("name")
+    val info = scriptInfo(JSONObject().put("version", meta.getString("version")).put("platforms", JSONArray(platforms)))
+    return MusicSource(link ?: "file-js:$name", name, false, info)
+}
+
+internal fun readSourceText(stream: InputStream): String = stream.bufferedReader().use { reader ->
+    buildString {
+        val buffer = CharArray(8192)
+        while (true) {
+            val n = reader.read(buffer)
+            if (n < 0) break
+            if (length + n > 1024 * 1024) throw ScriptImportError("音乐源超过大小限制。")
+            append(buffer, 0, n)
+        }
+    }.removePrefix("\uFEFF")
+}
+
+// The worker can only exchange JSON with the bounded request loop. The parent
+// has no Android JS bridge. Its opaque origin and CSP also apply to the blob worker.
+private const val BOOT = """
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; worker-src blob:; script-src 'unsafe-inline' 'unsafe-eval' blob:">
+<script>
+let result = null;
+let worker;
+const pending = [];
+function poll() { return result === null ? pending.shift() || null : result; }
+function inspect(text, meta, track) {
+  const setup = `
+    self.window = self;
+    const track = ` + JSON.stringify(track) + `;
+    const calls = new Map();
+    let sequence = 0;
+    self.onmessage = event => {
+      const {id, reply} = event.data;
+      const cb = calls.get(id);
+      calls.delete(id);
+      if (!cb) return;
+      if (!reply) return cb(new Error('Request failed'), null, null);
+      try { reply.body = JSON.parse(reply.body); } catch (_) {}
+      cb(null, reply, reply.body);
+    };
+    self.console = {log(){},warn(){},error(){},info(){},debug(){}};
+    const listeners = new Map();
+    self.lx = {
+      version:'2.0.0', env:'mobile', currentScriptInfo:` + JSON.stringify({...meta,rawScript:text}) + `,
+      EVENT_NAMES:{request:'request',inited:'inited',updateAlert:'updateAlert'},
+      on:async(event, listener)=>{
+        if (typeof listener !== 'function') throw TypeError('Invalid listener');
+        listeners.set(event, listener);
+      },
+      request:(url, options, callback)=>{
+        const done = typeof options === 'function' ? options : callback;
+        if (typeof done !== 'function') throw Error('Offline registration');
+        if (track) {
+          const id = ++sequence;
+          calls.set(id, done);
+          postMessage({id,url,options:typeof options === 'object' ? options : {}});
+          return ()=>calls.delete(id);
+        }
+        const timer = setTimeout(()=>done(new Error('Offline registration'), null, null), 0);
+        return ()=>clearTimeout(timer);
+      },
+      utils:{crypto:{},buffer:{
+        from:(value, encoding)=>{
+          if (typeof value !== 'string') return new Uint8Array(value);
+          if (encoding === 'base64') return Uint8Array.from(atob(value), c=>c.charCodeAt(0));
+          if (encoding === 'hex') return Uint8Array.from(value.match(/../g)||[], h=>parseInt(h,16));
+          return new TextEncoder().encode(value);
+        },
+        bufToString:(bytes, encoding)=>{
+          const data = new Uint8Array(bytes);
+          if (encoding === 'hex') return Array.from(data, b=>b.toString(16).padStart(2,'0')).join('');
+          if (encoding === 'base64') return btoa(Array.from(data, b=>String.fromCharCode(b)).join(''));
+          return new TextDecoder().decode(data);
+        }
+      }},
+      send:async(event, data)=>{
+        if (event !== 'inited') return;
+        const sources = data.sources || {};
+        if (track) {
+          const source = track.source, config = sources[source];
+          const quality = config && Array.isArray(config.qualitys) ? config.qualitys : [];
+          const type = ['flac24bit','flac','320k','128k'].find(q=>quality.includes(q)) || quality[0] || '128k';
+          setTimeout(async()=>{
+            try {
+              if (!config || !config.actions.includes('musicUrl')) throw Error();
+              const info = {type, musicInfo:track.musicInfo};
+              const answer = await listeners.get('request')({source, action:'musicUrl', info});
+              const link = typeof answer === 'string' ? answer : answer && answer.url;
+              postMessage({link:typeof link === 'string' ? link : ''});
+            } catch (_) { postMessage({link:''}); }
+          },0);
+          return;
+        }
+        postMessage(Object.keys(sources).filter(k => k !== 'local' &&
+          Array.isArray(sources[k].actions) && sources[k].actions.includes('musicUrl')));
+      }
+    };
+  `;
+  const url = URL.createObjectURL(new Blob([setup, '\n', text], {type:'text/javascript'}));
+  worker = new Worker(url);
+  const finish = ids => {
+    worker.terminate();
+    URL.revokeObjectURL(url);
+    result = ids;
+  };
+  worker.onmessage = e => {
+    if (track) {
+      const msg = e.data || {};
+      if (typeof msg.link === 'string') return finish({link:msg.link.slice(0,8193)});
+      if (Number.isInteger(msg.id) && typeof msg.url === 'string' && pending.length < 8) {
+        const data = JSON.stringify(msg);
+        if (data.length < 65536) pending.push(msg);
+        else finish([]);
+      } else finish([]);
+      return;
+    }
+    finish(Array.isArray(e.data) && e.data.length <= 24 &&
+    e.data.every(k => typeof k === 'string' && /^[a-zA-Z0-9_-]{1,24}$/.test(k)) ? e.data : []);
+  };
+  worker.onerror = e => { e.preventDefault(); finish([]); };
+}
+</script>"""
+
+@Suppress("SetJavaScriptEnabled")
+internal suspend fun inspectScript(context: Context, text: String, link: String?): MusicSource =
+    scriptSource(text, runWorker(context, text, null), link)
+
+internal suspend fun resolveTrack(context: Context, text: String, song: Song): String =
+    runWorker(context, text, lxInput(song))
+
+private suspend fun runWorker(context: Context, text: String, track: JSONObject?): String =
+    withContext(Dispatchers.Main) {
+        val meta = metadata(text)
+        val view = WebView(context)
+        try {
+            view.settings.apply {
+                blockNetworkLoads = true
+                allowContentAccess = false
+                allowFileAccess = false
+                javaScriptEnabled = true
+            }
+            val ids = withTimeoutOrNull(if (track == null) 6000L else 30000L) {
+                suspendCancellableCoroutine { ready ->
+                    view.webViewClient = object : WebViewClient() {
+                        override fun onPageFinished(view: WebView, url: String) {
+                            if (ready.isActive) ready.resume(Unit)
+                        }
+                    }
+                    view.loadData(Base64.encodeToString(BOOT.toByteArray(), Base64.NO_WRAP), "text/html", "base64")
+                }
+                view.evaluateJavascript("inspect(" + JSONObject.quote(text) + "," + meta + "," + track + ")", null)
+                var value = "null"
+                var requests = 0
+                val failures = ResolutionFailures()
+                while (value == "null") {
+                    delay(80)
+                    value = suspendCancellableCoroutine { pending ->
+                        view.evaluateJavascript("poll()") { if (pending.isActive) pending.resume(it ?: "null") }
+                    }
+                    if (track == null || value == "null") continue
+                    if (!value.startsWith("{")) throw ScriptImportError("音源执行失败，请检查脚本兼容性。")
+                    val msg = JSONObject(value)
+                    if (msg.has("link")) {
+                        val url = msg.optString("link")
+                        if (url.isBlank()) throw ScriptImportError(failures.message())
+                        value = withContext(Dispatchers.IO) { checkedPlaybackUrl(scriptEndpoint(url)) }
+                        break
+                    }
+                    if (++requests > 12) throw ScriptImportError("音源请求次数超限。")
+                    val reply = try {
+                        withContext(Dispatchers.IO) { scriptRequest(msg) }.also {
+                            failures.response(it.optInt("statusCode"), it.optString("body"))
+                        }
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) {
+                        failures.connection(e)
+                        null
+                    }
+                    if (reply != null) {
+                        val wait = retryDelaySeconds(reply)
+                        if (wait > 0) throw SourceLimited(wait)
+                    }
+                    val response = JSONObject().put("id", msg.getInt("id")).put("reply", reply ?: JSONObject.NULL)
+                    view.evaluateJavascript("worker.postMessage(" + response + ")", null)
+                    value = "null"
+                }
+                value
+            }
+            if (track != null && ids == null) throw ScriptImportError("音源解析超时，请切换音源。")
+            if (ids == null) throw ScriptImportError("脚本初始化超时，未收到 LX 注册事件。")
+            if (ids == "[]") throw ScriptImportError("脚本执行失败或未注册支持 musicUrl 的平台。")
+            ids
+        } finally {
+            view.destroy()
+        }
+    }
