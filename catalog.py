@@ -18,6 +18,14 @@ def build(root):
     for path in sorted((root / "packages").rglob("*.koreplugin")):
         with ZipFile(path) as archive:
             manifest = json.loads(archive.read("plugin.json"))
+            if manifest.get("applicationId") != "io.lanying.player" or not archive.read("plugin.sig"):
+                raise ValueError(f"Unexpected host or missing signature: {path}")
+            with archive.open("payload.kpg") as payload:
+                if hashlib.file_digest(payload, "sha256").hexdigest() != manifest["payload"]["sha256"]:
+                    raise ValueError(f"Incorrect payload digest: {path}")
+            if not re.fullmatch("[0-9a-f]{64}", manifest["guardSha256"]):
+                raise ValueError(f"Invalid guard digest: {path}")
+            compatibility = manifest["compatibility"]
         key, version = manifest["pluginId"], manifest["pluginVersion"]
         abi, = manifest["abis"]
         if key not in entries or abi not in ("arm64-v8a", "armeabi-v7a"):
@@ -32,7 +40,8 @@ def build(root):
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         releases[key].append(dict(version=version, abi=abi, size=path.stat().st_size,
                                   sha256=digest, url="./" + path.relative_to(root).as_posix(),
-                                  minSdk=26))
+                                  minSdk=26, guardSha256=manifest["guardSha256"],
+                                  minHostApi=compatibility["hostApiMin"], maxHostApi=compatibility["hostApiMax"]))
     if any(entries[key]["versions"] != versions for key, versions in releases.items()):
         for key, versions in releases.items():
             entries[key]["versions"] = versions
