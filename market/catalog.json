@@ -3,7 +3,16 @@
   "name": "澜映插件市场",
   "description": "澜映 Android 插件",
   "updatedAt": "2026-12-28T02:52:32Z",
-  "mirrors": [],
+  "mirrors": [
+    {
+      "name": "GH Proxy · com",
+      "prefix": "https://gh-proxy.com/"
+    },
+    {
+      "name": "GH Proxy · org",
+      "prefix": "https://gh-proxy.org/"
+    }
+  ],
   "entries": [
     {
       "id": "ijk",
