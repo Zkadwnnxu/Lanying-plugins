@@ -107,7 +107,30 @@ internal class MusicSession(private val context: Context) {
         return AtomicFile(File(context.noBackupFilesDir, "music-$key.js"))
     }
 
-    suspend fun registerScript(item: MusicSource, text: String) {
+    private var presetAttempted = false
+    fun importPreset() {
+        if (presetAttempted) return
+        presetAttempted = true
+        val link = prefs.getString("pendingScript", null) ?: return
+        scope.launch {
+            try {
+                if (sources.none { it.address == link }) {
+                    val text = withContext(Dispatchers.IO) { downloadSource(link) }
+                    val item = inspectScript(context, text, link)
+                    if (sources.none { it.address == link }) {
+                        registerScript(item, text, activate = selected.isEmpty() && sources.isEmpty() && library.isEmpty())
+                    }
+                }
+                prefs.edit().remove("pendingScript").apply()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = "内置音乐源导入失败（${e.javaClass.simpleName}），下次启动重试。"
+            }
+        }
+    }
+
+    suspend fun registerScript(item: MusicSource, text: String, activate: Boolean = true) {
         val profile = requireNotNull(item.script)
         require(sourceNameAvailable(sources, item.address, item.name))
         val old = sources.find { it.address == item.address }
@@ -124,7 +147,8 @@ internal class MusicSession(private val context: Context) {
             }
         }
         sources = sources.filterNot { it.address == item.address } + item
-        selectPlatform(item, old?.script?.active?.takeIf { it in profile.platforms } ?: profile.active)
+        if (activate) selectPlatform(item, old?.script?.active?.takeIf { it in profile.platforms } ?: profile.active)
+        else prefs.edit().putString("sources", JSONArray(sources.map { it.json() }).toString()).apply()
     }
 
     fun update(source: MusicSource?, items: List<Song>) {
