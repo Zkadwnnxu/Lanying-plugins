@@ -1,0 +1,160 @@
+package com.github.tvbox.osc.mobile.ext.music
+
+import okhttp3.*
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.net.InetAddress
+import java.net.Proxy
+import java.net.URI
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+internal data class OnlineList(val id: Long, val name: String, val count: Int, val cover: String)
+
+private fun JSONArray.objects() = (0 until length()).mapNotNull { optJSONObject(it) }
+private fun artwork(raw: String): String {
+    val url = raw.replaceFirst("http://", "https://")
+    return url.takeIf { Regex("""https://[a-zA-Z0-9.-]+/.*""").matches(it) }.orEmpty()
+}
+
+internal fun onlineRows(tracks: List<Song>, saved: List<Song>): List<Song> {
+    val library = saved.associateBy { it.url }
+    return tracks.map { song -> library[song.url]?.let { song.copy(favorite = it.favorite, played = it.played) } ?: song }
+}
+
+internal fun catalogSongs(json: JSONObject): List<Song> {
+    val root = json.optJSONObject("playlist") ?: json.optJSONObject("result") ?: json
+    val rows = root.optJSONArray("songs") ?: root.optJSONArray("tracks") ?: return emptyList()
+    return rows.objects().mapNotNull { track ->
+        val id = track.optLong("id")
+        val title = track.optString("name")
+        if (id <= 0 || title.isBlank()) return@mapNotNull null
+        val album = track.optJSONObject("album") ?: track.optJSONObject("al")
+        val artists = track.optJSONArray("artists") ?: track.optJSONArray("ar")
+        val artist = artists?.objects()?.joinToString(" / ") { it.optString("name") }.orEmpty()
+        Song("lx:wy:$id", title, artist, album?.optString("name").orEmpty(),
+            artwork(album?.optString("picUrl").orEmpty()), track.optInt("duration", track.optInt("dt")))
+    }.distinctBy { it.url }
+}
+
+internal fun catalogLists(json: JSONObject): List<OnlineList> {
+    val root = json.optJSONObject("result") ?: json
+    val rows = root.optJSONArray("list") ?: root.optJSONArray("playlists") ?: return emptyList()
+    return rows.objects().mapNotNull {
+        val id = it.optLong("id")
+        val name = it.optString("name")
+        if (id <= 0 || name.isBlank()) null else OnlineList(id, name, it.optInt("trackCount"), artwork(it.optString("coverImgUrl")))
+    }.distinctBy { it.id }
+}
+
+internal fun lxInput(song: Song): JSONObject {
+    require(song.url.matches(Regex("lx:wy:[0-9]+")))
+    val id = song.url.substringAfterLast(':')
+    val info = JSONObject().put("songmid", id).put("id", id).put("source", "wy")
+        .put("name", song.title).put("singer", song.artist).put("albumName", song.album).put("img", song.cover)
+    return JSONObject().put("source", "wy").put("musicInfo", info)
+}
+
+internal fun publicAddress(ip: InetAddress): Boolean {
+    if (ip.isAnyLocalAddress || ip.isLoopbackAddress || ip.isSiteLocalAddress ||
+        ip.isLinkLocalAddress || ip.isMulticastAddress) return false
+    val bytes = ip.address
+    val first = bytes[0].toInt() and 255
+    val second = bytes[1].toInt() and 255
+    return if (bytes.size == 16) first in 32..63 && !(first == 32 && second == 2)
+    else first in 1..223 && !(first == 100 && second in 64..127) &&
+        !(first == 198 && second in 18..19) && !(first == 192 && second == 0)
+}
+
+// A device VPN may synthesize benchmark-range DNS answers. Require a named
+// HTTPS origin with normal hostname verification, never an IP literal.
+internal fun allowedLookup(host: String, address: InetAddress): Boolean {
+    if (publicAddress(address)) return true
+    val bytes = address.address
+    return bytes.size == 4 && (bytes[0].toInt() and 255) == 198 &&
+        (bytes[1].toInt() and 255) in 18..19 &&
+        host.matches(Regex("""[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"""))
+}
+
+internal fun lxEndpoint(url: String): String {
+    require(url.length in 1..8192)
+    val uri = onlineAddress(URI(""), url)
+    require(uri.port == -1 || uri.port == 443)
+    return uri.toASCIIString()
+}
+
+// No shared cookies, redirects or ambient app credentials for script requests.
+private val client by lazy {
+    OkHttpClient.Builder().proxy(Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false)
+        .dns { host -> Dns.SYSTEM.lookup(host).also { addresses ->
+            if (addresses.isEmpty() || !addresses.all { allowedLookup(host, it) }) throw java.net.UnknownHostException()
+        } }.callTimeout(10, TimeUnit.SECONDS).build()
+}
+
+internal fun scriptEndpoint(raw: String): String =
+    lxEndpoint(if (raw.startsWith("http://", true)) "https://" + raw.drop(7) else raw)
+
+private data class Reply(val status: Int, val text: String, val headers: JSONObject)
+
+private fun fetch(request: Request, max: Int): Reply =
+    client.newCall(request).execute().use { response ->
+        val body = response.body() ?: throw IOException()
+        val type = body.contentType()?.type()
+        if (type == "audio" || type == "video" || body.contentLength() > max) throw IOException()
+        val source = body.source()
+        if (source.request(max.toLong() + 1)) throw IOException()
+        val headers = JSONObject()
+        response.headers().names().filterNot { it.equals("Set-Cookie", true) }.forEach {
+            headers.put(it.lowercase(), response.header(it))
+        }
+        Reply(response.code(), source.readUtf8(), headers)
+    }
+
+internal object OnlineCatalog {
+    private fun get(path: String): JSONObject {
+        val (code, text) = fetch(Request.Builder().url("https://music.163.com/api/$path").build(), 8 * 1024 * 1024)
+        if (code != 200) throw SourceHttpError(code)
+        return JSONObject(text).also { if (it.optInt("code", 200) != 200) throw IOException() }
+    }
+    fun charts() = catalogLists(get("toplist"))
+    fun playlists() = catalogLists(get("playlist/list?order=hot&limit=36&offset=0"))
+    fun songs(id: Long) = catalogSongs(get("playlist/detail?id=$id"))
+    fun search(text: String) = catalogSongs(get("search/get?s=${URLEncoder.encode(text, "UTF-8")}&type=1&limit=50&offset=0"))
+    fun searchLists(text: String) = catalogLists(get("search/get?s=${URLEncoder.encode(text, "UTF-8")}&type=1000&limit=36&offset=0"))
+}
+
+internal fun checkedPlaybackUrl(raw: String): String {
+    val url = lxEndpoint(raw)
+    client.dns().lookup(URI(url).host)
+    return url
+}
+
+internal fun scriptRequest(message: JSONObject): JSONObject {
+    val url = scriptEndpoint(message.getString("url"))
+    val request = Request.Builder().url(url)
+    val opts = message.optJSONObject("options") ?: JSONObject()
+    val headers = opts.optJSONObject("headers") ?: JSONObject()
+    for (key in headers.keys()) {
+        if (key.lowercase() in setOf("accept", "content-type", "user-agent", "referer", "origin", "authorization") ||
+            key.startsWith("x-", true)) request.header(key, headers.getString(key))
+    }
+    when (opts.optString("method", "GET").uppercase()) {
+        "GET" -> Unit
+        "POST" -> {
+            val form = opts.optJSONObject("form")
+            if (form != null) {
+                val builder = FormBody.Builder()
+                for (key in form.keys()) builder.add(key, form.optString(key))
+                request.post(builder.build())
+            } else {
+                val content = opts.optString("body", "")
+                val mime = headers.optString("Content-Type", headers.optString("content-type", "application/json"))
+                request.post(RequestBody.create(MediaType.parse(mime), content))
+            }
+        }
+        else -> throw IOException()
+    }
+    val (code, text, responseHeaders) = fetch(request.build(), 512 * 1024)
+    return JSONObject().put("statusCode", code).put("body", text).put("headers", responseHeaders)
+}
