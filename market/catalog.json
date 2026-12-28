@@ -1,0 +1,105 @@
+{
+  "schemaVersion": 1,
+  "name": "澜映插件市场",
+  "description": "澜映 Android 插件",
+  "updatedAt": "2026-12-28T02:52:32Z",
+  "mirrors": [],
+  "entries": [
+    {
+      "id": "ijk",
+      "name": "IJK 播放器",
+      "kind": "plugin",
+      "description": "IJK 播放引擎。",
+      "category": "播放器",
+      "versions": []
+    },
+    {
+      "id": "java",
+      "name": "Java 运行时",
+      "kind": "plugin",
+      "description": "Java 接口运行支持。",
+      "category": "运行时",
+      "versions": []
+    },
+    {
+      "id": "media3",
+      "name": "Media3 / Exo 播放器",
+      "kind": "plugin",
+      "description": "Media3 播放引擎。",
+      "category": "播放器",
+      "versions": []
+    },
+    {
+      "id": "node",
+      "name": "Node.js 运行时",
+      "kind": "plugin",
+      "description": "Node.js 接口与项目运行支持。",
+      "category": "运行时",
+      "versions": []
+    },
+    {
+      "id": "nodeprojects",
+      "name": "Node.js 项目管理器",
+      "kind": "plugin",
+      "description": "导入本地 Node.js 项目，安装 npm 依赖，独立启动、停止和查看实时日志",
+      "category": "扩展",
+      "versions": []
+    },
+    {
+      "id": "python",
+      "name": "Python 运行时",
+      "kind": "plugin",
+      "description": "Python 接口运行支持。",
+      "category": "运行时",
+      "versions": []
+    },
+    {
+      "id": "quickjs",
+      "name": "QuickJS 运行时",
+      "kind": "plugin",
+      "description": "JavaScript 接口运行支持。",
+      "category": "运行时",
+      "versions": []
+    },
+    {
+      "id": "ssh",
+      "name": "SSH 管理",
+      "kind": "plugin",
+      "description": "管理多台 SSH 主机、使用交互终端、监控系统资源、浏览和传输文件、编辑代码及管理 Docker 容器。",
+      "category": "扩展",
+      "versions": []
+    },
+    {
+      "id": "ui",
+      "name": "澜映 界面",
+      "kind": "plugin",
+      "description": "首页、媒体浏览、设置与播放器界面。",
+      "category": "界面",
+      "versions": []
+    },
+    {
+      "id": "webpages",
+      "name": "网页",
+      "kind": "plugin",
+      "description": "从底部导航浏览网页，支持媒体资源、搜索与播放。",
+      "category": "扩展",
+      "versions": []
+    },
+    {
+      "id": "zhuiju",
+      "name": "追剧",
+      "kind": "plugin",
+      "description": "追剧推荐、追更周历、详情页追更与剧评、高级配置",
+      "category": "扩展",
+      "versions": []
+    },
+    {
+      "id": "music",
+      "name": "音乐",
+      "kind": "plugin",
+      "description": "本地音频、播放队列与进度控制",
+      "category": "extension",
+      "versions": []
+    }
+  ]
+}
