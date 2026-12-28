@@ -20,6 +20,18 @@ internal class MusicSession(private val context: Context) {
     var library by mutableStateOf(runCatching { readSongs(prefs.getString("songs", "[]")!!) }
         .getOrElse { error = "曲库读取失败"; emptyList() })
         private set
+    var sources by mutableStateOf(runCatching { readSources(prefs.getString("sources", "[]")!!) }
+        .getOrElse { error = "音乐源读取失败"; emptyList() })
+        private set
+    var selected by mutableStateOf(prefs.getString("selected", "").orEmpty()
+        .takeIf { id -> id == LOCAL || sources.any { it.address == id } }.orEmpty())
+        private set
+    val source get() = sources.find { it.address == selected }
+    val sourceName get() = when (selected) {
+        LOCAL -> "本地音乐"
+        else -> source?.script?.platformName ?: source?.name ?: "全部音乐"
+    }
+    val visible by derivedStateOf { library.browsable(selected, source) }
     var queue by mutableStateOf(emptyList<String>())
         private set
     var current by mutableStateOf<String?>(null)
@@ -43,10 +55,49 @@ internal class MusicSession(private val context: Context) {
         prefs.edit().putString("songs", JSONArray(items.map { it.json() }).toString()).apply()
     }
 
-    fun add(items: List<Song>) {
-        val old = library.associateBy { it.url }
-        save((items.map { s -> old[s.url]?.let { s.copy(favorite = it.favorite, played = it.played) } ?: s } +
-            library).distinctBy { it.url })
+    fun select(id: String) {
+        if (id == selected) return
+        selected = id
+        prefs.edit().putString("selected", id).apply()
+    }
+
+    fun selectPlatform(item: MusicSource, platform: String) {
+        val profile = requireNotNull(item.script)
+        require(platform in profile.platforms)
+        sources = sources.map { if (it.address == item.address) it.copy(script = profile.copy(active = platform)) else it }
+        selected = item.address
+        prefs.edit().putString("sources", JSONArray(sources.map { it.json() }).toString())
+            .putString("selected", selected).apply()
+    }
+
+    fun registerScript(item: MusicSource) {
+        val profile = requireNotNull(item.script)
+        require(sourceNameAvailable(sources, item.address, item.name))
+        val old = sources.find { it.address == item.address }
+        require(old == null || old.script != null)
+        sources = sources.filterNot { it.address == item.address } + item
+        selectPlatform(item, old?.script?.active?.takeIf { it in profile.platforms } ?: profile.active)
+    }
+
+    fun update(source: MusicSource?, items: List<Song>) {
+        val id = source?.address.orEmpty()
+        require(items.isEmpty() || sources.none { it.address == id && it.script != null })
+        val next = updateTracks(library, id, items)
+        if (source != null) sources = sources.filterNot { it.address == id } +
+            (if (items.isEmpty()) emptyList() else listOf(source))
+        val urls = next.mapTo(hashSetOf()) { it.url }
+        if (current != null && current !in urls) stop()
+        queue = queue.filter { it in urls }
+        library = next
+        selected = when {
+            source == null -> LOCAL
+            items.isNotEmpty() -> id
+            selected == id -> ""
+            else -> selected
+        }
+        prefs.edit().putString("selected", selected)
+            .putString("sources", JSONArray(sources.map { it.json() }).toString())
+            .putString("songs", JSONArray(next.map { it.json() }).toString()).apply()
     }
 
     fun favorite(item: Song) = save(library.map { if (it.url == item.url) it.copy(favorite = !it.favorite) else it })

@@ -1,0 +1,165 @@
+package com.github.tvbox.osc.mobile.ext.music
+
+import android.content.Context
+import android.util.Base64
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.InputStream
+import kotlin.coroutines.resume
+
+internal data class ScriptInfo(val version: String, val platforms: List<String>, val active: String) {
+    fun json() = JSONObject().put("version", version).put("platforms", JSONArray(platforms)).put("active", active)
+    val platformName get() = platformLabel(active)
+}
+
+internal fun platformLabel(id: String) = when (id) {
+    "tx" -> "QQ音乐"
+    "wy" -> "网易云音乐"
+    "kw" -> "酷我音乐"
+    "kg" -> "酷狗音乐"
+    "mg" -> "咪咕音乐"
+    else -> id
+}
+
+internal fun scriptInfo(data: JSONObject): ScriptInfo {
+    val list = data.getJSONArray("platforms")
+    val ids = List(list.length()) { list.getString(it) }.distinct()
+    require(ids.size in 1..24 && ids.all { it.matches(Regex("[a-zA-Z0-9_-]{1,24}")) })
+    return ScriptInfo(data.getString("version"), ids, data.optString("active").takeIf { it in ids } ?: ids.first())
+}
+
+internal class ScriptImportError(message: String) : IllegalArgumentException(message)
+
+private fun metadata(text: String): JSONObject {
+    fun tag(key: String) = Regex("""(?m)^\s*(?:\*|//)?\s*@${key}[ \t]+([^\r\n*]{1,64})""")
+        .find(text.take(4096))?.groupValues?.get(1)?.trim().orEmpty()
+    val name = tag("name")
+    if (name.isBlank() || name.length > 40) throw ScriptImportError("脚本缺少有效的 @name 名称。")
+    val version = tag("version").ifEmpty { "未知" }
+    return JSONObject().put("name", name).put("version", version)
+        .put("author", tag("author")).put("description", tag("description")).put("homepage", tag("homepage"))
+}
+
+internal fun scriptSource(text: String, platforms: String, link: String? = null): MusicSource {
+    val meta = metadata(text)
+    val name = meta.getString("name")
+    val info = scriptInfo(JSONObject().put("version", meta.getString("version")).put("platforms", JSONArray(platforms)))
+    return MusicSource(link ?: "file-js:$name", name, false, info)
+}
+
+internal fun readSourceText(stream: InputStream): String = stream.bufferedReader().use { reader ->
+    buildString {
+        val buffer = CharArray(8192)
+        while (true) {
+            val n = reader.read(buffer)
+            if (n < 0) break
+            if (length + n > 1024 * 1024) throw ScriptImportError("音乐源超过大小限制。")
+            append(buffer, 0, n)
+        }
+    }.removePrefix("\uFEFF")
+}
+
+// Only a short list of platform identifiers crosses the worker boundary. The parent
+// has no Android JS bridge. Its opaque origin and CSP also apply to the blob worker.
+private const val BOOT = """
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; worker-src blob:; script-src 'unsafe-inline' 'unsafe-eval' blob:">
+<script>
+let result = null;
+function inspect(text, meta) {
+  const setup = `
+    self.window = self;
+    self.console = {log(){},warn(){},error(){},info(){},debug(){}};
+    const listeners = new Map();
+    self.lx = {
+      version:'2.0.0', env:'mobile', currentScriptInfo:` + JSON.stringify({...meta,rawScript:text}) + `,
+      EVENT_NAMES:{request:'request',inited:'inited',updateAlert:'updateAlert'},
+      on:async(event, listener)=>{
+        if (typeof listener !== 'function') throw TypeError('Invalid listener');
+        listeners.set(event, listener);
+      },
+      request:(url, options, callback)=>{
+        const done = typeof options === 'function' ? options : callback;
+        if (typeof done !== 'function') throw Error('Offline registration');
+        const timer = setTimeout(()=>done(new Error('Offline registration'), null, null), 0);
+        return ()=>clearTimeout(timer);
+      },
+      utils:{crypto:{},buffer:{
+        from:(value, encoding)=>{
+          if (typeof value !== 'string') return new Uint8Array(value);
+          if (encoding === 'base64') return Uint8Array.from(atob(value), c=>c.charCodeAt(0));
+          if (encoding === 'hex') return Uint8Array.from(value.match(/../g)||[], h=>parseInt(h,16));
+          return new TextEncoder().encode(value);
+        },
+        bufToString:(bytes, encoding)=>{
+          const data = new Uint8Array(bytes);
+          if (encoding === 'hex') return Array.from(data, b=>b.toString(16).padStart(2,'0')).join('');
+          if (encoding === 'base64') return btoa(Array.from(data, b=>String.fromCharCode(b)).join(''));
+          return new TextDecoder().decode(data);
+        }
+      }},
+      send:async(event, data)=>{
+        if (event !== 'inited') return;
+        const sources = data.sources || {};
+        postMessage(Object.keys(sources).filter(k => k !== 'local' &&
+          Array.isArray(sources[k].actions) && sources[k].actions.includes('musicUrl')));
+      }
+    };
+  `;
+  const url = URL.createObjectURL(new Blob([setup, '\n', text], {type:'text/javascript'}));
+  const worker = new Worker(url);
+  const finish = ids => {
+    worker.terminate();
+    URL.revokeObjectURL(url);
+    result = ids;
+  };
+  worker.onmessage = e => finish(Array.isArray(e.data) && e.data.length <= 24 &&
+    e.data.every(k => typeof k === 'string' && /^[a-zA-Z0-9_-]{1,24}$/.test(k)) ? e.data : []);
+  worker.onerror = e => { e.preventDefault(); finish([]); };
+}
+</script>"""
+
+@Suppress("SetJavaScriptEnabled")
+internal suspend fun inspectScript(context: Context, text: String, link: String?): MusicSource =
+    withContext(Dispatchers.Main) {
+        val meta = metadata(text)
+        val view = WebView(context)
+        try {
+            view.settings.apply {
+                blockNetworkLoads = true
+                allowContentAccess = false
+                allowFileAccess = false
+                javaScriptEnabled = true
+            }
+            val ids = withTimeoutOrNull(6000) {
+                suspendCancellableCoroutine { ready ->
+                    view.webViewClient = object : WebViewClient() {
+                        override fun onPageFinished(view: WebView, url: String) {
+                            if (ready.isActive) ready.resume(Unit)
+                        }
+                    }
+                    view.loadData(Base64.encodeToString(BOOT.toByteArray(), Base64.NO_WRAP), "text/html", "base64")
+                }
+                view.evaluateJavascript("inspect(" + JSONObject.quote(text) + "," + meta + ")", null)
+                var value = "null"
+                while (value == "null") {
+                    delay(80)
+                    value = suspendCancellableCoroutine { pending ->
+                        view.evaluateJavascript("result") { if (pending.isActive) pending.resume(it ?: "null") }
+                    }
+                }
+                value
+            }
+            if (ids == null) throw ScriptImportError("脚本初始化超时，未收到 LX 注册事件。")
+            if (ids == "[]") throw ScriptImportError("脚本执行失败或未注册支持 musicUrl 的平台。")
+            scriptSource(text, ids, link)
+        } finally {
+            view.destroy()
+        }
+    }
