@@ -8,6 +8,10 @@ import android.media.MediaPlayer
 import android.net.Uri
 import androidx.compose.runtime.*
 import org.json.JSONArray
+import kotlinx.coroutines.*
+import java.io.File
+import android.util.AtomicFile
+import java.security.MessageDigest
 
 internal class MusicSession(private val context: Context) {
     private val prefs = context.getSharedPreferences("lanying.music", Context.MODE_PRIVATE)
@@ -20,11 +24,36 @@ internal class MusicSession(private val context: Context) {
     var library by mutableStateOf(runCatching { readSongs(prefs.getString("songs", "[]")!!) }
         .getOrElse { error = "曲库读取失败"; emptyList() })
         private set
+    var sources by mutableStateOf(runCatching { readSources(prefs.getString("sources", "[]")!!) }
+        .getOrElse { error = "音乐源读取失败"; emptyList() })
+        private set
+    var selected by mutableStateOf(prefs.getString("selected", "").orEmpty()
+        .takeIf { id -> id == LOCAL || sources.any { it.address == id } }.orEmpty())
+        private set
+    val source get() = sources.find { it.address == selected }
+    val sourceName get() = when (selected) {
+        LOCAL -> "本地音乐"
+        else -> source?.script?.platformName ?: source?.name ?: "全部音乐"
+    }
+    val visible by derivedStateOf { library.browsable(selected, source) }
     var queue by mutableStateOf(emptyList<String>())
         private set
     var current by mutableStateOf<String?>(null)
         private set
-    val song get() = library.firstOrNull { it.url == current }
+    private var streamed by mutableStateOf(emptyList<Song>())
+    val queueSongs get() = (streamed + library).associateBy { it.url }.let { rows -> queue.mapNotNull(rows::get) }
+    val song get() = library.firstOrNull { it.url == current } ?: streamed.find { it.url == current }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var resolving: Job? = null
+    private var queueResolver: MusicSource? = null
+    private val window = ResolutionWindow()
+
+    private fun limited(source: String): Boolean {
+        val wait = window.remaining(source, android.os.SystemClock.elapsedRealtime())
+        if (wait == 0L) return false
+        error = "音源请求过于频繁，请在 $wait 秒后重试或切换音源。"
+        return true
+    }
     var mode by mutableIntStateOf(prefs.getInt("mode", 0))
         private set
     var playing by mutableStateOf(false)
@@ -43,13 +72,78 @@ internal class MusicSession(private val context: Context) {
         prefs.edit().putString("songs", JSONArray(items.map { it.json() }).toString()).apply()
     }
 
-    fun add(items: List<Song>) {
-        val old = library.associateBy { it.url }
-        save((items.map { s -> old[s.url]?.let { s.copy(favorite = it.favorite, played = it.played) } ?: s } +
-            library).distinctBy { it.url })
+    fun select(id: String) {
+        if (id == selected) return
+        selected = id
+        prefs.edit().putString("selected", id).apply()
     }
 
-    fun favorite(item: Song) = save(library.map { if (it.url == item.url) it.copy(favorite = !it.favorite) else it })
+    fun selectPlatform(item: MusicSource, platform: String) {
+        val profile = requireNotNull(item.script)
+        require(platform in profile.platforms)
+        sources = sources.map { if (it.address == item.address) it.copy(script = profile.copy(active = platform)) else it }
+        selected = item.address
+        prefs.edit().putString("sources", JSONArray(sources.map { it.json() }).toString())
+            .putString("selected", selected).apply()
+    }
+
+    private fun scriptFile(id: String): AtomicFile {
+        val key = MessageDigest.getInstance("SHA-256").digest(id.toByteArray()).joinToString("") { "%02x".format(it) }
+        return AtomicFile(File(context.noBackupFilesDir, "music-$key.js"))
+    }
+
+    suspend fun registerScript(item: MusicSource, text: String) {
+        val profile = requireNotNull(item.script)
+        require(sourceNameAvailable(sources, item.address, item.name))
+        val old = sources.find { it.address == item.address }
+        require(old == null || old.script != null)
+        withContext(Dispatchers.IO) {
+            val file = scriptFile(item.address)
+            val stream = file.startWrite()
+            try {
+                stream.write(text.toByteArray())
+                file.finishWrite(stream)
+            } catch (e: Exception) {
+                file.failWrite(stream)
+                throw e
+            }
+        }
+        sources = sources.filterNot { it.address == item.address } + item
+        selectPlatform(item, old?.script?.active?.takeIf { it in profile.platforms } ?: "wy".takeIf { it in profile.platforms } ?: profile.active)
+    }
+
+    fun update(source: MusicSource?, items: List<Song>) {
+        val id = source?.address.orEmpty()
+        require(items.isEmpty() || sources.none { it.address == id && it.script != null })
+        val next = updateTracks(library, id, items)
+        if (source != null) sources = sources.filterNot { it.address == id } +
+            (if (items.isEmpty()) emptyList() else listOf(source))
+        if (items.isEmpty() && source?.script != null) {
+            if (queueResolver?.address == id) { stop(); queueResolver = null }
+            scriptFile(id).delete()
+        }
+        val urls = (next + streamed).mapTo(hashSetOf()) { it.url }
+        if (current != null && current !in urls) stop()
+        queue = queue.filter { it in urls }
+        library = next
+        selected = when {
+            source == null -> LOCAL
+            items.isNotEmpty() -> id
+            selected == id -> ""
+            else -> selected
+        }
+        prefs.edit().putString("selected", selected)
+            .putString("sources", JSONArray(sources.map { it.json() }).toString())
+            .putString("songs", JSONArray(next.map { it.json() }).toString()).apply()
+    }
+
+    private fun rememberTrack(item: Song, change: (Song) -> Song) {
+        val old = library.find { it.url == item.url }
+        if (old == null) save(listOf(change(item)) + library)
+        else save(library.map { if (it.url == item.url) change(it) else it })
+    }
+
+    fun favorite(item: Song) = rememberTrack(item) { it.copy(favorite = !it.favorite) }
 
     fun remove(item: Song) {
         if (item.url == current) stop()
@@ -69,6 +163,17 @@ internal class MusicSession(private val context: Context) {
     }
 
     fun start(item: Song, items: List<Song>) {
+        val resolver = source?.takeIf { it.script?.active == "wy" }
+        if (item.url.startsWith("lx:") && resolver == null) {
+            error = "请点击双箭头，选择 LX 音源下的网易云音乐，再播放在线曲目。"
+            return
+        }
+        if (item.url.startsWith("lx:") && resolver != null) {
+            if (window.duplicate(queueResolver?.address, current, resolver.address, item.url, resolving?.isActive == true)) return
+            if (limited(resolver.address)) return
+        }
+        queueResolver = resolver
+        streamed = items.filter { it.url.startsWith("lx:") }
         queue = items.map { it.url }
         play(item.url)
     }
@@ -87,6 +192,41 @@ internal class MusicSession(private val context: Context) {
         stop()
         error = null
         current = url
+        if (!url.startsWith("lx:")) {
+            prepare(url, url)
+            return
+        }
+        val item = song
+        val resolver = queueResolver
+        if (item == null || resolver == null) {
+            stop()
+            error = "请选用支持网易云音乐的 LX 音源。"
+            return
+        }
+        if (limited(resolver.address)) { stop(); return }
+        resolving = scope.launch {
+            try {
+                val script = withContext(Dispatchers.IO) {
+                    try { readSourceText(scriptFile(resolver.address).openRead()) }
+                    catch (e: java.io.FileNotFoundException) { throw ScriptImportError("旧版只保存了平台信息，请重新导入一次 JS 脚本。") }
+                }
+                val address = resolveTrack(context, script, item)
+                ensureActive()
+                if (current == url) prepare(url, address)
+            } catch (e: CancellationException) { throw e }
+            catch (e: SourceLimited) {
+                stop()
+                window.limit(resolver.address, e.seconds, android.os.SystemClock.elapsedRealtime())
+                limited(resolver.address)
+            }
+            catch (e: Exception) {
+                stop()
+                error = (e as? ScriptImportError)?.message ?: "解析失败，请检查音源或网络。"
+            }
+        }
+    }
+
+    private fun prepare(url: String, address: String) {
         val mp = MediaPlayer()
         player = mp
         mp.setAudioAttributes(attrs)
@@ -95,7 +235,9 @@ internal class MusicSession(private val context: Context) {
             duration = it.duration.coerceAtLeast(0)
             ready = true
             toggle()
-            if (playing) save(library.map { s -> if (s.url == url) s.copy(played = System.currentTimeMillis(), duration = duration) else s })
+            if (playing) song?.let { item ->
+                rememberTrack(item) { it.copy(played = System.currentTimeMillis(), duration = duration) }
+            }
         }
         mp.setOnCompletionListener { if (it === player) skip(1, true) }
         mp.setOnErrorListener { failed, what, extra ->
@@ -106,7 +248,8 @@ internal class MusicSession(private val context: Context) {
             true
         }
         try {
-            mp.setDataSource(context, Uri.parse(url))
+            if (url.startsWith("lx:")) mp.setDataSource(context, Uri.parse(address), mapOf("android-allow-cross-domain-redirect" to "0"))
+            else mp.setDataSource(context, Uri.parse(address))
             mp.prepareAsync()
         } catch (e: Exception) {
             stop()
@@ -138,6 +281,8 @@ internal class MusicSession(private val context: Context) {
     }
 
     fun stop() {
+        resolving?.cancel()
+        resolving = null
         val old = player
         player = null
         old?.release()
