@@ -403,7 +403,7 @@
       "id": "music",
       "name": "音乐",
       "kind": "plugin",
-      "description": "本地曲库、在线歌单、收藏、最近播放和迷你播放器",
+      "description": "本地音乐、自定义音乐源、快速切换、收藏和播放历史",
       "category": "extension",
       "versions": [
         {
