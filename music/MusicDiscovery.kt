@@ -28,8 +28,8 @@ internal fun MusicDiscovery(
 ) {
     val colors = MaterialTheme.colorScheme
     val platform = s.catalogPlatform
-    val catalog = remember(platform) { PlatformCatalog(platform) }
-    val label = if (platform.isEmpty()) s.sourceName else platformLabel(platform)
+    val catalog = remember(platform, s.selected, s.catalogRevision) { s.catalog() }
+    val label = if (platform.isEmpty() || s.source?.provider == true) s.sourceName else platformLabel(platform)
     var section by remember(catalog.supported) { mutableIntStateOf(0) }
     var text by remember { mutableStateOf("") }
     var query by remember { mutableStateOf("") }
@@ -43,13 +43,13 @@ internal fun MusicDiscovery(
     var remoteTracks by remember(catalog, s.selected) { mutableStateOf(emptyList<Song>()) }
     var lists by remember(catalog, s.selected) { mutableStateOf(emptyList<OnlineList>()) }
     var busy by remember(catalog, s.selected) { mutableStateOf(false) }
-    var failed by remember(catalog, s.selected) { mutableStateOf(false) }
+    var failed by remember(catalog, s.selected) { mutableStateOf<String?>(null) }
     val change: (Int) -> Unit = { section = it; detail = null }
     BackHandler(target != null || section != 0) { if (target != null) detail = null else change(0) }
     LaunchedEffect(catalog, s.selected, section, target, query, searchLists, refresh) {
         remoteTracks = emptyList()
         lists = emptyList()
-        failed = false
+        failed = null
         busy = false
         state.scrollToItem(0)
         if (!catalog.supported) return@LaunchedEffect
@@ -76,7 +76,7 @@ internal fun MusicDiscovery(
                 }
             }
         } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { failed = true }
+        catch (e: Exception) { failed = (e as? ScriptImportError)?.message ?: "目录加载失败" }
         finally { busy = false }
     }
     val tracks = when {
@@ -185,7 +185,7 @@ internal fun MusicDiscovery(
                 }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 else if (!catalog.supported && platform.isNotEmpty()) Text("$label 暂未提供在线目录")
-                else if (failed) TextButton({ refresh++ }) { Text("加载失败，点击重试") }
+                else if (failed != null) TextButton({ refresh++ }) { Text("$failed · 点击重试") }
                 else if (lists.isEmpty() && tracks.isEmpty())
                     Text(if (section == 3 && query.isBlank()) "输入关键词搜索$label" else "暂无结果")
             }

@@ -1,0 +1,101 @@
+package com.github.tvbox.osc.mobile.ext.music
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.*
+
+internal data class LyricLine(val ms: Int, val text: String)
+private val stamp = Regex("""\[(\d{1,3}):([0-5]\d)(?:[.:](\d{1,3}))?]""")
+private val offset = Regex("""(?i)\[offset:([+-]?\d+)]""")
+
+internal fun lyricLines(raw: String): List<LyricLine> {
+    val shift = offset.find(raw)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(-600000, 600000) ?: 0
+    val lines = raw.take(120000).lineSequence().map { it.trim().removePrefix("\uFEFF") }.filter { it.isNotEmpty() }.take(4000).toList()
+    val timed = lines.flatMap { line ->
+        val words = line.replace(stamp, "").trim().take(500)
+        if (words.isBlank()) emptyList() else stamp.findAll(line).take(30).map {
+            val (min, sec, frac) = it.destructured
+            LyricLine((min.toInt()*60000 + sec.toInt()*1000 + frac.padEnd(3,'0').toInt() + shift).coerceAtLeast(0), words)
+        }.toList()
+    }
+    return if (timed.isNotEmpty()) timed.sortedBy { it.ms }
+        else lines.filterNot { it.startsWith("[") && it.endsWith("]") }.map { LyricLine(-1,it.take(500)) }
+}
+
+internal fun activeLine(lines: List<LyricLine>, ms: Int): Int {
+    if (lines.firstOrNull()?.ms == -1) return -1
+    var low = 0
+    var high = lines.size
+    while (low < high) {
+        val middle = (low + high) ushr 1
+        if (lines[middle].ms <= ms) low = middle + 1 else high = middle
+    }
+    return low - 1
+}
+
+@Composable
+internal fun Lyrics(s: MusicSession, song: Song) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val file = remember(song.url) { java.io.File(context.filesDir, "lyrics-${providerKey(song.url)}.lrc") }
+    var lines by remember(song.url) { mutableStateOf(emptyList<LyricLine>()) }
+    var status by remember(song.url) { mutableStateOf("正在加载歌词…") }
+    var revision by remember(song.url) { mutableIntStateOf(0) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val text = readSourceText(requireNotNull(context.contentResolver.openInputStream(uri)))
+                    require(text.length <= 120000 && lyricLines(text).isNotEmpty())
+                    file.writeText(text)
+                }
+                revision++
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { s.error = "无法读取歌词，请选择 UTF-8 格式的 LRC 或文本文件。" }
+        }
+    }
+    LaunchedEffect(song.url, revision) {
+        try {
+            val saved = withContext(Dispatchers.IO) { if (file.isFile) file.readText() else null }
+            val raw = saved ?: s.lyrics(song)
+            lines = withContext(Dispatchers.Default) { lyricLines(raw) }
+            status = "暂无歌词"
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { status = "歌词加载失败" }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(if (lines.isEmpty()) status else "歌词", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+        TextButton({
+            try { picker.launch(arrayOf("*/*")) }
+            catch (_: android.content.ActivityNotFoundException) { s.error = "设备没有文件选择器" }
+        }) { Text("导入 LRC") }
+    }
+    if (lines.isEmpty()) return
+    val list = rememberLazyListState()
+    val active = activeLine(lines, s.position)
+    LaunchedEffect(active, lines) {
+        if (active >= 0) list.animateScrollToItem((active - 1).coerceAtLeast(0))
+    }
+    LazyColumn(Modifier.fillMaxWidth().height(142.dp), state = list) {
+        itemsIndexed(lines) { index, line ->
+            val highlighted = active == index
+            Text(line.text, Modifier.fillMaxWidth().clickable(enabled = s.ready && line.ms >= 0) { s.seek(line.ms) }
+                .padding(vertical = 7.dp), textAlign = TextAlign.Center,
+                fontWeight = if (highlighted) FontWeight.Bold else FontWeight.Normal,
+                color = if (highlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}

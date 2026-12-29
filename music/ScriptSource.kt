@@ -19,8 +19,8 @@ internal val qualityLabels = mapOf("flac24bit" to "Hi-Res", "flac" to "无损", 
 internal fun qualityOptions(list: JSONArray?): List<String> =
     qualityLabels.keys.filter { key -> list != null && (0 until list.length()).any { list.optString(it) == key } }
 
-internal data class ScriptInfo(val version: String, val platforms: List<String>, val active: String) {
-    fun json() = JSONObject().put("version", version).put("platforms", JSONArray(platforms)).put("active", active)
+internal data class ScriptInfo(val version: String, val platforms: List<String>, val active: String, val subscription: String = "") {
+    fun json() = JSONObject().put("version", version).put("platforms", JSONArray(platforms)).put("active", active).put("subscription", subscription)
     val platformName get() = platformLabel(active)
 }
 
@@ -37,7 +37,7 @@ internal fun scriptInfo(data: JSONObject): ScriptInfo {
     val list = data.getJSONArray("platforms")
     val ids = List(list.length()) { list.getString(it) }.distinct()
     require(ids.size in 1..24 && ids.all { it.matches(Regex("[a-zA-Z0-9_-]{1,24}")) })
-    return ScriptInfo(data.getString("version"), ids, data.optString("active").takeIf { it in ids } ?: ids.first())
+    return ScriptInfo(data.getString("version"), ids, data.optString("active").takeIf { it in ids } ?: ids.first(), data.optString("subscription"))
 }
 
 // A single resolution may contact several services. Do not attribute a
@@ -207,6 +207,11 @@ function inspect(text, meta, track) {
           const type = quality.includes(track.preferred) ? track.preferred : ['flac24bit','flac','320k','128k'].find(q=>quality.includes(q)) || quality[0] || '128k';
           setTimeout(async()=>{
             try {
+              if (track.action === 'lyric') {
+                if (!config || !config.actions.includes('lyric')) return postMessage({lyric:''});
+                const value = await listeners.get('request')({source, action:'lyric', info:{musicInfo:track.musicInfo}});
+                return postMessage({lyric:typeof value === 'string' ? value : value?.lyric || value?.lrc || ''});
+              }
               if (!config || !config.actions.includes('musicUrl')) throw Error();
               const info = {type, musicInfo:track.musicInfo};
               const answer = await listeners.get('request')({source, action:'musicUrl', info});
@@ -231,6 +236,7 @@ function inspect(text, meta, track) {
   worker.onmessage = e => {
     if (track) {
       const msg = e.data || {};
+      if (track.action === 'lyric' && typeof msg.lyric === 'string') return finish({lyric:msg.lyric.slice(0,120000)});
       if (typeof msg.link === 'string') return finish({link:msg.link.slice(0,8193), options:Array.isArray(msg.options) ? msg.options.filter(q=>typeof q === 'string' && q.length<20).slice(0,16) : []});
       if (Number.isInteger(msg.id) && typeof msg.url === 'string' && pending.length < 8) {
         const data = JSON.stringify(msg);
@@ -254,9 +260,14 @@ internal suspend fun resolveTrack(context: Context, text: String, song: Song,
     preferred: String = "", onOptions: (List<String>) -> Unit = {}): String =
     runWorker(context, text, lxInput(song).put("preferred", preferred), onOptions)
 
-private suspend fun runWorker(context: Context, text: String, track: JSONObject?, onOptions: (List<String>) -> Unit = {}): String =
+internal suspend fun runWorker(context: Context, text: String, track: JSONObject?, onOptions: (List<String>) -> Unit = {}, provider: Boolean = false): String =
     withContext(Dispatchers.Main) {
-        val meta = metadata(text)
+        val meta = if (!provider) metadata(text) else withContext(Dispatchers.IO) {
+            val crypto = try {
+                context.assets.open("js/lib/crypto-js.js").bufferedReader().use { it.readText() }
+            } catch (_: java.io.FileNotFoundException) { "" }
+            JSONObject().put("crypto", crypto)
+        }
         val view = WebView(context)
         try {
             view.settings.apply {
@@ -272,7 +283,7 @@ private suspend fun runWorker(context: Context, text: String, track: JSONObject?
                             if (ready.isActive) ready.resume(Unit)
                         }
                     }
-                    view.loadData(Base64.encodeToString(BOOT.toByteArray(), Base64.NO_WRAP), "text/html", "base64")
+                    view.loadData(Base64.encodeToString((if (provider) PROVIDER_BOOT else BOOT).toByteArray(), Base64.NO_WRAP), "text/html", "base64")
                 }
                 view.evaluateJavascript("inspect(" + JSONObject.quote(text) + "," + meta + "," + track + ")", null)
                 var value = "null"
@@ -286,7 +297,18 @@ private suspend fun runWorker(context: Context, text: String, track: JSONObject?
                     if (track == null || value == "null") continue
                     if (!value.startsWith("{")) throw ScriptImportError("音源执行失败，请检查脚本兼容性。")
                     val msg = JSONObject(value)
-                    if (msg.has("link")) {
+                    if (!provider && track.optString("action") == "lyric" && msg.has("lyric")) break
+                    if (provider && msg.has("result")) {
+                        value = msg.getJSONObject("result").toString()
+                        break
+                    }
+                    if (provider && msg.has("failed")) throw ScriptImportError(when (msg.optString("failed")) {
+                        "dependency" -> "插件依赖暂不支持。"
+                        "unsupported" -> "此插件未提供该功能。"
+                        "network", "http" -> "插件目录请求失败。"
+                        else -> "插件运行失败，请检查插件版本。"
+                    })
+                    if (!provider && msg.has("link")) {
                         onOptions(qualityOptions(msg.optJSONArray("options")))
                         val url = msg.optString("link")
                         if (url.isBlank()) throw ScriptImportError(failures.message())
@@ -295,7 +317,7 @@ private suspend fun runWorker(context: Context, text: String, track: JSONObject?
                     }
                     if (++requests > 12) throw ScriptImportError("音源请求次数超限。")
                     val reply = try {
-                        withContext(Dispatchers.IO) { scriptRequest(msg) }.also {
+                        withContext(Dispatchers.IO) { if (provider) providerRequest(msg) else scriptRequest(msg) }.also {
                             failures.response(it.optInt("statusCode"), it.optString("body"))
                         }
                     } catch (e: CancellationException) { throw e }

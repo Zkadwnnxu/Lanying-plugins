@@ -7,7 +7,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 
-private val trackKey = Regex("lx:(wy|kg|kw|tx|mg):[a-zA-Z0-9_-]{1,128}")
+private val trackKey = Regex("lx:(wy|kg|kw|tx|mg|mf[0-9a-f]{16}):[a-zA-Z0-9_-]{1,128}")
 internal val Song.platform get() = trackKey.matchEntire(url)?.groupValues?.get(1)
 
 private fun JSONObject.text(vararg keys: String) = keys.asSequence()
