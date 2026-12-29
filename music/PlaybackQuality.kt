@@ -10,6 +10,11 @@ internal fun localQuality(context: Context, uri: Uri): String? {
     if (uri.scheme != "file" && uri.scheme != "content") return null
     val extractor = MediaExtractor()
     try {
+        // Some Android extractors expose decoded PCM even for a FLAC input.
+        val flac = context.contentResolver.openInputStream(uri)?.buffered()?.use { input ->
+            input.read() == 0x66 && input.read() == 0x4c && input.read() == 0x61 && input.read() == 0x43
+        }
+        if (flac == true) return "无损"
         extractor.setDataSource(context, uri, null)
         for (i in 0 until extractor.trackCount) {
             val format = extractor.getTrackFormat(i)
