@@ -295,6 +295,7 @@ internal suspend fun runWorker(context: Context, text: String, track: JSONObject
                 var value = "null"
                 var requests = 0
                 val failures = ResolutionFailures()
+                val probeQuality = mutableMapOf<String, String>()
                 while (value == "null") {
                     delay(80)
                     value = suspendCancellableCoroutine { pending ->
@@ -305,7 +306,10 @@ internal suspend fun runWorker(context: Context, text: String, track: JSONObject
                     val msg = JSONObject(value)
                     if (!provider && track.optString("action") == "lyric" && msg.has("lyric")) break
                     if (provider && msg.has("result")) {
-                        value = msg.getJSONObject("result").toString()
+                        val result = msg.getJSONObject("result")
+                        result.remove("probeQuality")
+                        probeQuality[result.optString("url")]?.let { result.put("probeQuality", it) }
+                        value = result.toString()
                         break
                     }
                     if (provider && msg.has("failed")) throw ScriptImportError(when (msg.optString("failed")) {
@@ -323,7 +327,7 @@ internal suspend fun runWorker(context: Context, text: String, track: JSONObject
                     }
                     if (++requests > 12) throw ScriptImportError("音源请求次数超限。")
                     val reply = try {
-                        withContext(Dispatchers.IO) { if (provider) providerRequest(msg) else scriptRequest(msg) }.also {
+                        withContext(Dispatchers.IO) { if (provider) providerRequest(msg, track.optString("action") == "play") else scriptRequest(msg) }.also {
                             failures.response(it.optInt("statusCode"), it.optString("body"))
                         }
                     } catch (e: CancellationException) { throw e }
@@ -332,6 +336,7 @@ internal suspend fun runWorker(context: Context, text: String, track: JSONObject
                         null
                     }
                     if (reply != null) {
+                        (reply.remove("probeQuality") as? String)?.let { probeQuality[msg.getString("url")] = it }
                         val wait = retryDelaySeconds(reply)
                         if (wait > 0) throw SourceLimited(wait)
                     }

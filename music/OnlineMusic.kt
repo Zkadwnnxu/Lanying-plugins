@@ -192,7 +192,31 @@ internal fun providerDownload(url: String): String {
     return reply.text.removePrefix("\uFEFF")
 }
 
-internal fun providerRequest(message: JSONObject): JSONObject {
+internal fun providerProbe(message: JSONObject, playback: Boolean): Request? {
+    if (!playback || !message.optBoolean("binary")) return null
+    val options = message.optJSONObject("options") ?: return null
+    val headers = options.optJSONObject("headers") ?: return null
+    val range = headers.keys().asSequence().firstOrNull { it.equals("range", true) } ?: return null
+    require(headers.optString(range) == "bytes=0-1023")
+    val request = lxRequest(message)
+    require(request.isHttps && request.method() == "GET")
+    return request.newBuilder().header("Range", "bytes=0-1023").header("Accept-Encoding", "identity").build()
+}
+
+internal fun probeBytes(source: okio.BufferedSource): okio.ByteString {
+    val out = okio.Buffer()
+    while (out.size < 1024L && source.read(out, 1024L - out.size) > 0) Unit
+    return out.readByteString()
+}
+
+internal fun providerRequest(message: JSONObject, playback: Boolean): JSONObject {
+    // Some plugins check the file signature before returning a playable URL.
+    val probe = providerProbe(message, playback)
+    if (probe != null) return client.newCall(probe).execute().use { response ->
+        val data = if (response.isSuccessful) probeBytes(requireNotNull(response.body()).source()) else okio.ByteString.EMPTY
+        JSONObject().put("statusCode", response.code()).put("body", data.hex()).put("headers", JSONObject())
+            .put("probeQuality", flacHeaderQuality(data.toByteArray()))
+    }
     val request = lxRequest(message)
     val (code, text, headers) = fetch(request, 2 * 1024 * 1024, message.optBoolean("binary"))
     val reply = JSONObject().put("statusCode", code).put("body", text).put("headers", headers)

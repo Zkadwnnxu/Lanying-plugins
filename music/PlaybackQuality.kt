@@ -51,6 +51,13 @@ internal fun playbackQuality(mp: MediaPlayer, requested: String): String {
     return qualityText(mime, bitrate, requested, bits)
 }
 
+internal fun reportedQuality(preferred: String, actual: String): String? {
+    val reported = if (actual == "hires") "flac24bit" else actual
+    if (reported !in qualityLabels) return null
+    if (preferred.isNotEmpty() && preferred != reported) throw ScriptImportError("音源未提供所选音质。")
+    return reported
+}
+
 internal fun resumePosition(position: Int, duration: Int): Int =
     if (duration > 0) position.coerceIn(0, duration - 1) else position.coerceAtLeast(0)
 

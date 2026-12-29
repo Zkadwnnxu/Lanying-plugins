@@ -77,7 +77,8 @@ internal class MusicSession(private val context: Context) {
                     requested = quality
                 }
                 val script = scriptText(resolver)
-                val address = if (resolver.provider) providerPlayback(script, item, value, update)
+                var detected: String? = null
+                val address = if (resolver.provider) providerPlayback(script, item, value, update) { detected = it }
                     else resolveTrack(context, script, item, value, update)
                 ensureActive()
                 if (value.isNotEmpty() && requested != value) throw ScriptImportError("音源不支持所选音质。")
@@ -116,7 +117,7 @@ internal class MusicSession(private val context: Context) {
                 options = choices
                 preferred = value
                 requestedQuality = requested
-                refreshQuality(next, address)
+                refreshQuality(next, address, detected)
                 prefs.edit().putString(qualityKey(resolver, item), value).apply()
             } catch (_: TimeoutCancellationException) {
                 error = "切换音质超时，保留原音质。"
@@ -353,7 +354,7 @@ internal class MusicSession(private val context: Context) {
         return JSONObject(runWorker(context, scriptText(source), track)).optString("lyric")
     }
 
-    private suspend fun providerPlayback(script: String, item: Song, preferred: String, onOptions: (List<String>, String) -> Unit): String {
+    private suspend fun providerPlayback(script: String, item: Song, preferred: String, onOptions: (List<String>, String) -> Unit, onDetected: (String) -> Unit): String {
         val job = JSONObject().put("action","play").put("entity",JSONObject(item.identifiers.getValue("entity")))
             .put("quality", preferred).put("direct", true)
         val result = providerCall(context, script, job)
@@ -374,11 +375,9 @@ internal class MusicSession(private val context: Context) {
             }
             throw ScriptImportError("插件只提供解析参数，缺少支持${platformLabel(platform)}的 LX 音源。")
         }
-        val reported = result.optString("reported").let { if (it == "hires") "flac24bit" else it }
-        if (reported in qualityLabels && reported != result.optString("requested")) {
-            throw ScriptImportError("音源未提供所选音质。")
-        }
-        onOptions(providerOptions(result.optJSONArray("options")), result.optString("requested"))
+        val reported = reportedQuality(preferred, result.optString("reported"))
+        ((result.opt("probeQuality") as? String) ?: qualityLabels[reported])?.let(onDetected)
+        onOptions(providerOptions(result.optJSONArray("options")), reported ?: result.optString("requested"))
         val url = result.optString("url")
         if (url.isBlank()) throw ScriptImportError("插件没有返回播放地址。")
         return withContext(Dispatchers.IO) { checkedPlaybackUrl(url) }
@@ -440,10 +439,11 @@ internal class MusicSession(private val context: Context) {
                     requestedQuality = requested
                     if (preferred !in choices) preferred = ""
                 }
-                val address = if (resolver.provider) providerPlayback(script, item, preferred, updateOptions)
+                var detected: String? = null
+                val address = if (resolver.provider) providerPlayback(script, item, preferred, updateOptions) { detected = it }
                     else resolveTrack(context, script, item, preferred, updateOptions)
                 ensureActive()
-                if (current == url) prepare(url, address)
+                if (current == url) prepare(url, address, detected)
             } catch (e: CancellationException) { throw e }
             catch (e: SourceLimited) {
                 stop()
@@ -457,7 +457,7 @@ internal class MusicSession(private val context: Context) {
         }
     }
 
-    private fun prepare(url: String, address: String) {
+    private fun prepare(url: String, address: String, detected: String? = null) {
         val mp = MediaPlayer()
         player = mp
         mp.setAudioAttributes(attrs)
@@ -466,7 +466,7 @@ internal class MusicSession(private val context: Context) {
             duration = it.duration.coerceAtLeast(0)
             ready = true
             toggle()
-            refreshQuality(mp, address)
+            refreshQuality(mp, address, detected)
             if (playing) song?.let { item ->
                 rememberTrack(item) { it.copy(played = System.currentTimeMillis(), duration = duration) }
             }
@@ -482,7 +482,11 @@ internal class MusicSession(private val context: Context) {
         }
     }
 
-    private fun refreshQuality(mp: MediaPlayer, address: String) {
+    private fun refreshQuality(mp: MediaPlayer, address: String, detected: String?) {
+        if (detected != null) {
+            currentQuality = detected
+            return
+        }
         currentQuality = playbackQuality(mp, requestedQuality)
         scope.launch {
             val local = withContext(Dispatchers.IO) { localQuality(context, Uri.parse(address)) }
