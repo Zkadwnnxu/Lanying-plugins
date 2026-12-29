@@ -40,7 +40,13 @@ internal fun lyricLines(raw: String): List<LyricLine> {
         val words = line.replace(stamp, "").trim().take(500)
         if (words.isBlank()) emptyList() else stamp.findAll(line).take(30).map {
             val (min, sec, frac) = it.destructured
-            LyricLine((min.toInt()*60000 + sec.toInt()*1000 + frac.padEnd(3,'0').toInt() + shift).coerceAtLeast(0), words)
+            val millis = when (frac.length) {
+                1 -> frac.toInt() * 100
+                2 -> frac.toInt() * 10
+                3 -> frac.toInt()
+                else -> 0
+            }
+            LyricLine((min.toInt()*60000 + sec.toInt()*1000 + millis + shift).coerceAtLeast(0), words)
         }.toList()
     }
     return if (timed.isNotEmpty()) timed.sortedBy { it.ms }
