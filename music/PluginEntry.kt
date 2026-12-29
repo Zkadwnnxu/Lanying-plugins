@@ -182,6 +182,36 @@ private fun MusicBar(s: MusicSession, song: Song) {
 }
 
 @Composable
+private fun QualityMenu(s: MusicSession) {
+    val selectable = s.options.isNotEmpty()
+    var menu by remember(s.current) { mutableStateOf(false) }
+    Box {
+        TextButton(onClick = { menu = true }, enabled = selectable && !s.switchingQuality && s.ready,
+            modifier = Modifier.widthIn(max = 104.dp),
+            contentPadding = PaddingValues(horizontal = 4.dp),
+            colors = ButtonDefaults.textButtonColors(disabledContentColor = MaterialTheme.colorScheme.primary)) {
+            Text(if (s.switchingQuality) "切换中…" else s.currentQuality + if (selectable) " ▾" else "", maxLines = 1,
+                style = MaterialTheme.typography.labelMedium)
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            Text("选择音质", Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.labelMedium)
+            s.options.asReversed().forEach { value ->
+                val title = when (value) {
+                    "128k" -> "128K · 标准"
+                    "320k" -> "320K · 极高"
+                    "flac" -> "FLAC · 无损"
+                    else -> qualityLabels.getValue(value)
+                }
+                DropdownMenuItem(text = { Text(title) },
+                    trailingIcon = { if (value == s.preferred) Text("✓") },
+                    onClick = { s.selectQuality(value); menu = false })
+            }
+        }
+    }
+}
+
+@Composable
 private fun Player(s: MusicSession, song: Song, close: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     var drag by remember(s.current) { mutableStateOf<Float?>(null) }
@@ -191,25 +221,11 @@ private fun Player(s: MusicSession, song: Song, close: () -> Unit) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Cover(song, Modifier.size(48.dp))
             Column(Modifier.weight(1f).padding(horizontal = 8.dp)) { Labels(song) }
+            if (s.ready || s.options.isNotEmpty()) QualityMenu(s)
             Heart(s, song)
             IconButton(close) { Icon(Icons.Rounded.KeyboardArrowDown, "收起播放器") }
         }
         key(song.url) { Lyrics(s, song) }
-        if (s.options.isNotEmpty()) {
-            var menu by remember(s.current) { mutableStateOf(false) }
-            Box {
-                TextButton({ menu = true }) { Text("音质 · ${s.currentQuality} ▾") }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    (listOf("") + s.options).forEach { value ->
-                        DropdownMenuItem(text = { Text(qualityLabels[value] ?: "优先最高音质") },
-                            onClick = { s.selectQuality(value); menu = false })
-                    }
-                }
-            }
-            Text("下次播放 · ${qualityLabels[s.preferred] ?: "优先最高音质"}", style = MaterialTheme.typography.bodySmall)
-        } else if (s.ready) {
-            Text("音质 · ${s.currentQuality}", style = MaterialTheme.typography.bodySmall)
-        }
         Slider(drag ?: s.position.toFloat(), { drag = it }, valueRange = 0f..s.duration.coerceAtLeast(1).toFloat(),
             enabled = s.ready && s.duration > 0, onValueChangeFinished = { drag?.let { s.seek(it.toInt()) }; drag = null })
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -506,7 +522,7 @@ private fun Sources(s: MusicSession, close: () -> Unit) {
                     if (file != null) readSourceText(requireNotNull(context.contentResolver.openInputStream(file)))
                     else downloadSource(requireNotNull(link))
                 }
-                val item = inspectScript(context, text, link)
+                val item = s.inspectMusicScript(text, link)
                 when {
                     s.sources.any { it.address == item.address && it.script == null } ->
                         s.error = "此地址已用作歌单或音频，请先移除原来源。"
@@ -545,12 +561,12 @@ private fun Sources(s: MusicSession, close: () -> Unit) {
                     tint = if (chosen) colors.primary else colors.onSurfaceVariant)
                 Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
                     Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
-                    Text(if (source?.provider == true) "订阅插件 · ${source.script?.version}" else source?.script?.let { "JS v${it.version} · ${it.platforms.size} 个平台" }
+                    Text(if (source?.provider == true) "音乐插件 · ${source.script?.version}" else source?.script?.let { "JS v${it.version} · ${it.platforms.size} 个平台" }
                         ?: "${s.library.fromSource(id).size} 首", style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant)
                 }
                 if (source != null) {
-                    if (source.provider) IconButton({ subscribe(requireNotNull(source.script).subscription, false) }, enabled = !busy) {
+                    if (!source.script?.subscription.isNullOrEmpty()) IconButton({ subscribe(requireNotNull(source.script).subscription, false) }, enabled = !busy) {
                         Icon(Icons.Rounded.Refresh, "刷新所属订阅")
                     } else if (source.script != null && id.startsWith("https:", true)) IconButton({ script(id) }, enabled = !busy) {
                         Icon(Icons.Rounded.Refresh, "更新${source.name}")

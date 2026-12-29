@@ -23,10 +23,25 @@ internal fun subscriptionEntries(text: String): List<SubscriptionEntry> {
     }.distinctBy { it.url }
 }
 
-internal fun providerKey(text: String) = MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
-    .take(8).joinToString("") { "%02x".format(it) }
+internal fun scriptKey(text: String) = MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
+    .joinToString("") { "%02x".format(it) }
 
-internal val MusicSource.provider get() = !script?.subscription.isNullOrEmpty()
+internal fun providerKey(text: String) = scriptKey(text).take(16)
+
+internal val MusicSource.provider get() = script?.active?.matches(Regex("mf[0-9a-f]{16}")) == true
+
+internal fun providerModule(text: String) =
+    Regex("""\bmodule\s*\.\s*exports\b|\bexports\s*\.\s*(?:search|getMediaSource|getTopLists)\b""").containsMatchIn(text)
+
+internal fun standaloneProvider(info: JSONObject, link: String?, previous: MusicSource?): MusicSource {
+    val name = info.optString("name").trim().take(48)
+    if (name.isBlank() || name == "null") throw ScriptImportError("插件未声明名称或平台。")
+    val address = link ?: "file-plugin:$name"
+    val id = "mf" + providerKey(address)
+    val subscription = previous?.script?.subscription.orEmpty()
+    return MusicSource(address, previous?.name ?: name, false,
+        ScriptInfo(info.optString("version", "未知").take(32), listOf(id), id, subscription))
+}
 
 internal suspend fun providerCall(context: Context, script: String, job: JSONObject): JSONObject =
     JSONObject(runWorker(context, script, job, provider = true))

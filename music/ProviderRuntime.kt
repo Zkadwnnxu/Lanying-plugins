@@ -10,6 +10,13 @@ async function invoke(job) {
     if(callback){calls.delete(e.data.id); callback(e.data.reply)}
  };
  const request=async o=>{
+    // Decline unsupported encrypted QRC before dispatch so the plugin can select its LRC fallback.
+    if(job.action==="lyrics" && typeof o.body==="string" && o.body.includes("GetPlayLyricInfo")){
+      let req;
+      try { req=JSON.parse(o.body)?.req } catch (_) { /* Not a JSON request. */ }
+      if(req?.module==="music.musichallSong.PlayLyricInfo" && req.method==="GetPlayLyricInfo"
+          && req.param?.crypt===1 && req.param?.qrc===1) throw Error("unsupported");
+    }
     const id=++seq;
     const reply=await new Promise(done=>{
         calls.set(id,done);
@@ -104,14 +111,17 @@ async function invoke(job) {
   }
   case "play":{
     const qualities=Object.keys(entity.qualities||{});
-    const options=qualities.length?qualities:Array.isArray(m.supportedQualities)?m.supportedQualities:[];
-    const quality=options.includes(job.quality)?job.quality:options[0]||"standard";
-    if(h?.media?.prepare){
+    const options=Array.isArray(m.supportedQualities)&&m.supportedQualities.length?m.supportedQualities:qualities;
+    const wanted=job.quality==="flac24bit"&&options.includes("hires")?"hires":job.quality;
+    const quality=options.includes(wanted)?wanted:
+      ["hires","flac24bit","flac","320k","128k"].find(q=>options.includes(q))||options[0]||"standard";
+    const direct=h?.media?.resolve && (job.direct || ["master","atmos"].includes(quality));
+    if(h?.media?.prepare && !direct){
       const prepared=await h.media.prepare({entity,quality},sdk);
-      if(prepared?.protocol==="lx")return {prepared};
+      if(prepared?.protocol==="lx")return {prepared,options,direct:!!h.media.resolve};
     }
     const media=h?await h.media.resolve({entity,quality},sdk):await plugin.getMediaSource(entity,quality);
-    return {url:typeof media==="string"?media:media?.url,options,requested:quality};
+    return {url:typeof media==="string"?media:media?.url,options,requested:quality==="hires"?"flac24bit":quality,reported:media?.quality};
   }
   default:throw Error("unsupported");
  }

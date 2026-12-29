@@ -21,9 +21,21 @@ internal data class LyricLine(val ms: Int, val text: String)
 private val stamp = Regex("""\[(\d{1,3}):([0-5]\d)(?:[.:](\d{1,3}))?]""")
 private val offset = Regex("""(?i)\[offset:([+-]?\d+)]""")
 
+private fun encodedLyric(text: String): Boolean {
+    if (text.length < 64) return false
+    var digits = 0
+    for (c in text) {
+        if (c.isWhitespace()) continue
+        if (c !in '0'..'9' && c !in 'a'..'f' && c !in 'A'..'F') return false
+        digits++
+    }
+    return digits >= 64
+}
+
 internal fun lyricLines(raw: String): List<LyricLine> {
+    if (encodedLyric(raw.removePrefix("\uFEFF"))) return emptyList()
     val shift = offset.find(raw)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(-600000, 600000) ?: 0
-    val lines = raw.take(120000).lineSequence().map { it.trim().removePrefix("\uFEFF") }.filter { it.isNotEmpty() }.take(4000).toList()
+    val lines = raw.take(120000).lineSequence().map { it.trim().removePrefix("\uFEFF") }.filter { it.isNotEmpty() && !encodedLyric(it.replace(stamp, "")) }.take(4000).toList()
     val timed = lines.flatMap { line ->
         val words = line.replace(stamp, "").trim().take(500)
         if (words.isBlank()) emptyList() else stamp.findAll(line).take(30).map {
@@ -70,8 +82,12 @@ internal fun Lyrics(s: MusicSession, song: Song) {
     LaunchedEffect(song.url, revision) {
         try {
             val saved = withContext(Dispatchers.IO) { if (file.isFile) file.readText() else null }
-            val raw = saved ?: s.lyrics(song)
-            lines = withContext(Dispatchers.Default) { lyricLines(raw) }
+            val local = withContext(Dispatchers.Default) { saved?.let(::lyricLines) }
+            if (!local.isNullOrEmpty()) lines = local
+            else {
+                val raw = s.lyrics(song)
+                lines = withContext(Dispatchers.Default) { lyricLines(raw) }
+            }
             status = "暂无歌词"
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { status = "歌词加载失败" }

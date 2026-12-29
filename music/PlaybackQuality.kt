@@ -11,10 +11,16 @@ internal fun localQuality(context: Context, uri: Uri): String? {
     val extractor = MediaExtractor()
     try {
         // Some Android extractors expose decoded PCM even for a FLAC input.
-        val flac = context.contentResolver.openInputStream(uri)?.buffered()?.use { input ->
-            input.read() == 0x66 && input.read() == 0x4c && input.read() == 0x61 && input.read() == 0x43
+        val header = ByteArray(26)
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            var read = 0
+            while (read < header.size) {
+                val count = input.read(header, read, header.size - read)
+                if (count <= 0) break
+                read += count
+            }
+            if (read == header.size) flacHeaderQuality(header)?.let { return it }
         }
-        if (flac == true) return "无损"
         extractor.setDataSource(context, uri, null)
         for (i in 0 until extractor.trackCount) {
             val format = extractor.getTrackFormat(i)
@@ -37,23 +43,36 @@ internal fun playbackQuality(mp: MediaPlayer, requested: String): String {
     val format = runCatching {
         mp.trackInfo.firstOrNull { it.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO }?.format
     }.getOrNull()
-    val mime = format?.getString(MediaFormat.KEY_MIME) ?: runCatching {
+    val mime = format?.getString(MediaFormat.KEY_MIME)?.takeUnless { it == "audio/raw" } ?: runCatching {
         mp.metrics?.getString(MediaPlayer.MetricsConstants.MIME_TYPE_AUDIO)
     }.getOrNull()
     val bitrate = runCatching { format?.getInteger(MediaFormat.KEY_BIT_RATE) }.getOrNull()
-    return qualityText(mime, bitrate, requested)
+    val bits = runCatching { format?.getInteger("bits-per-sample") }.getOrNull()
+    return qualityText(mime, bitrate, requested, bits)
 }
 
-internal fun qualityText(mime: String?, bitrate: Int?, requested: String): String {
-    val codec = when (mime?.lowercase()) {
-        "audio/flac", "audio/x-flac", "audio/alac", "audio/x-alac" -> return "无损"
-        "audio/mpeg" -> "MP3"
-        "audio/aac", "audio/mp4a-latm" -> "AAC"
-        "audio/opus" -> "Opus"
-        "audio/vorbis" -> "Vorbis"
-        "audio/raw" -> "PCM"
-        else -> null
+internal fun resumePosition(position: Int, duration: Int): Int =
+    if (duration > 0) position.coerceIn(0, duration - 1) else position.coerceAtLeast(0)
+
+internal fun flacHeaderQuality(bytes: ByteArray): String? {
+    if (bytes.size < 26 || String(bytes, 0, 4, Charsets.US_ASCII) != "fLaC" || (bytes[4].toInt() and 127) != 0) return null
+    // STREAMINFO packs the sample depth minus one across two bytes.
+    val depth = (((bytes[20].toInt() and 1) shl 4) or ((bytes[21].toInt() and 255) ushr 4)) + 1
+    return if (depth >= 24) "Hi-Res" else "无损"
+}
+
+internal fun qualityText(mime: String?, bitrate: Int?, requested: String, bits: Int? = null): String {
+    val audio = mime?.lowercase()
+    if (audio in setOf("audio/flac", "audio/x-flac", "audio/alac", "audio/x-alac")) {
+        return if ((bits ?: 0) >= 24) "Hi-Res" else "无损"
     }
-    if (bitrate != null && bitrate >= 1000) return "${bitrate / 1000} kbps"
-    return codec ?: qualityLabels[requested]?.let { "请求 $it" } ?: "未知"
+    if (audio == "audio/eac3-joc") return "Atmos"
+    if (audio != "audio/raw" && bitrate != null && bitrate >= 1000) {
+        return when (bitrate / 1000) {
+            128 -> "标准"
+            320 -> "极高"
+            else -> "${bitrate / 1000} kbps"
+        }
+    }
+    return qualityLabels[requested]?.let { "请求 $it" } ?: "未知"
 }

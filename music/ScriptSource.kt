@@ -15,7 +15,12 @@ import org.json.JSONObject
 import java.io.InputStream
 import kotlin.coroutines.resume
 
-internal val qualityLabels = mapOf("flac24bit" to "Hi-Res", "flac" to "无损", "320k" to "320 kbps", "128k" to "128 kbps")
+internal val qualityLabels = mapOf("master" to "Master", "atmos" to "Atmos", "dolby" to "Dolby", "flac24bit" to "Hi-Res",
+    "flac" to "无损", "320k" to "极高", "192k" to "192K", "128k" to "标准")
+internal fun providerOptions(list: JSONArray?): List<String> {
+    val keys = List(list?.length() ?: 0) { list?.optString(it) }.map { if (it == "hires") "flac24bit" else it }
+    return qualityLabels.keys.filter { it in keys }
+}
 internal fun qualityOptions(list: JSONArray?): List<String> =
     qualityLabels.keys.filter { key -> list != null && (0 until list.length()).any { list.optString(it) == key } }
 
@@ -203,7 +208,8 @@ function inspect(text, meta, track) {
         const sources = data.sources || {};
         if (track) {
           const source = track.source, config = sources[source];
-          const quality = config && Array.isArray(config.qualitys) ? config.qualitys : [];
+          const declared = config && Array.isArray(config.qualitys) ? config.qualitys : [];
+          const quality = track.allowed?.length ? declared.filter(q=>track.allowed.includes(q)) : declared;
           const type = quality.includes(track.preferred) ? track.preferred : ['flac24bit','flac','320k','128k'].find(q=>quality.includes(q)) || quality[0] || '128k';
           setTimeout(async()=>{
             try {
@@ -212,7 +218,7 @@ function inspect(text, meta, track) {
                 const value = await listeners.get('request')({source, action:'lyric', info:{musicInfo:track.musicInfo}});
                 return postMessage({lyric:typeof value === 'string' ? value : value?.lyric || value?.lrc || ''});
               }
-              if (!config || !config.actions.includes('musicUrl')) throw Error();
+              if (!config || !config.actions.includes('musicUrl') || (track.allowed?.length && !quality.includes(type))) throw Error();
               const info = {type, musicInfo:track.musicInfo};
               const answer = await listeners.get('request')({source, action:'musicUrl', info});
               const link = typeof answer === 'string' ? answer : answer && answer.url;
