@@ -1,6 +1,7 @@
 package com.github.tvbox.osc.mobile.ext.music
 
 import okhttp3.*
+import okio.ByteString.Companion.decodeHex
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -11,7 +12,7 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 internal data class OnlineList(val id: Long, val name: String, val count: Int, val cover: String,
-    val platform: String = "wy", val chart: Boolean = false)
+    val platform: String = "wy", val chart: Boolean = false, val entity: String = "")
 
 private fun JSONArray.objects() = (0 until length()).mapNotNull { optJSONObject(it) }
 internal fun artwork(raw: String): String {
@@ -104,7 +105,7 @@ internal fun scriptEndpoint(raw: String): String =
 
 private data class Reply(val status: Int, val text: String, val headers: JSONObject)
 
-private fun fetch(request: Request, max: Int): Reply =
+private fun fetch(request: Request, max: Int, binary: Boolean = false): Reply =
     client.newCall(request).execute().use { response ->
         val body = response.body() ?: throw IOException()
         val type = body.contentType()?.type()
@@ -115,7 +116,8 @@ private fun fetch(request: Request, max: Int): Reply =
         response.headers().names().filterNot { it.equals("Set-Cookie", true) }.forEach {
             headers.put(it.lowercase(), response.header(it))
         }
-        Reply(response.code(), source.readUtf8(), headers)
+        val text = if (binary) source.readByteString().hex() else source.readUtf8()
+        Reply(response.code(), text, headers)
     }
 
 internal fun metadata(request: Request): JSONObject {
@@ -182,6 +184,72 @@ internal fun lxRequest(message: JSONObject): Request {
         else -> throw IOException()
     }
     return request.build()
+}
+
+internal fun providerDownload(url: String): String {
+    val reply = fetch(Request.Builder().url(lxEndpoint(url)).build(), 1024 * 1024)
+    if (reply.status != 200) throw SourceHttpError(reply.status)
+    return reply.text.removePrefix("\uFEFF")
+}
+
+internal fun providerProbe(message: JSONObject, playback: Boolean): Request? {
+    if (!playback || !message.optBoolean("binary")) return null
+    val options = message.optJSONObject("options") ?: return null
+    val headers = options.optJSONObject("headers") ?: return null
+    val range = headers.keys().asSequence().firstOrNull { it.equals("range", true) } ?: return null
+    require(headers.optString(range) == "bytes=0-1023")
+    val request = lxRequest(message)
+    require(request.isHttps && request.method() == "GET")
+    return request.newBuilder().header("Range", "bytes=0-1023").header("Accept-Encoding", "identity").build()
+}
+
+internal fun probeBytes(source: okio.BufferedSource): okio.ByteString {
+    val out = okio.Buffer()
+    while (out.size < 1024L && source.read(out, 1024L - out.size) > 0) Unit
+    return out.readByteString()
+}
+
+internal fun providerRequest(message: JSONObject, playback: Boolean): JSONObject {
+    // Some plugins check the file signature before returning a playable URL.
+    val probe = providerProbe(message, playback)
+    if (probe != null) return client.newCall(probe).execute().use { response ->
+        val data = if (response.isSuccessful) probeBytes(requireNotNull(response.body()).source()) else okio.ByteString.EMPTY
+        JSONObject().put("statusCode", response.code()).put("body", data.hex()).put("headers", JSONObject())
+            .put("probeQuality", flacHeaderQuality(data.toByteArray()))
+    }
+    val request = lxRequest(message)
+    val (code, text, headers) = fetch(request, 2 * 1024 * 1024, message.optBoolean("binary"))
+    val reply = JSONObject().put("statusCode", code).put("body", text).put("headers", headers)
+    if (message.optBoolean("binary")) inflateMetadata(text)?.let { (skip, plain) ->
+        reply.put("skip", skip).put("plain", plain)
+    }
+    return reply
+}
+
+// The worker needs synchronous zlib decoding. Some catalogues prefix their stream with five bytes.
+internal fun inflateMetadata(hex: String): Pair<Int, String>? {
+    val data = hex.decodeHex().toByteArray()
+    for (offset in listOf(0, 5)) {
+        if (data.size < offset + 6 || data[offset].toInt() != 0x78) continue
+        val inflater = java.util.zip.Inflater()
+        try {
+            inflater.setInput(data, offset, data.size - offset)
+            val out = okio.Buffer()
+            val chunk = ByteArray(8192)
+            while (!inflater.finished()) {
+                val count = inflater.inflate(chunk)
+                if (count == 0 || out.size + count > 1024 * 1024) break
+                out.write(chunk, 0, count)
+            }
+            if (inflater.finished() && inflater.bytesWritten == out.size) return offset to out.readByteString().hex()
+        } catch (_: java.util.zip.DataFormatException) {
+            // Binary responses can also be uncompressed.
+            continue
+        } finally {
+            inflater.end()
+        }
+    }
+    return null
 }
 
 internal fun scriptRequest(message: JSONObject): JSONObject {

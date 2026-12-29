@@ -182,6 +182,36 @@ private fun MusicBar(s: MusicSession, song: Song) {
 }
 
 @Composable
+private fun QualityMenu(s: MusicSession) {
+    val selectable = s.options.isNotEmpty()
+    var menu by remember(s.current) { mutableStateOf(false) }
+    Box {
+        TextButton(onClick = { menu = true }, enabled = selectable && !s.switchingQuality && s.ready,
+            modifier = Modifier.widthIn(max = 104.dp),
+            contentPadding = PaddingValues(horizontal = 4.dp),
+            colors = ButtonDefaults.textButtonColors(disabledContentColor = MaterialTheme.colorScheme.primary)) {
+            Text(if (s.switchingQuality) "切换中…" else s.currentQuality + if (selectable) " ▾" else "", maxLines = 1,
+                style = MaterialTheme.typography.labelMedium)
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            Text("选择音质", Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.labelMedium)
+            s.options.asReversed().forEach { value ->
+                val title = when (value) {
+                    "128k" -> "128K · 标准"
+                    "320k" -> "320K · 极高"
+                    "flac" -> "FLAC · 无损"
+                    else -> qualityLabels.getValue(value)
+                }
+                DropdownMenuItem(text = { Text(title) },
+                    trailingIcon = { if (value == s.preferred) Text("✓") },
+                    onClick = { s.selectQuality(value); menu = false })
+            }
+        }
+    }
+}
+
+@Composable
 private fun Player(s: MusicSession, song: Song, close: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     var drag by remember(s.current) { mutableStateOf<Float?>(null) }
@@ -191,22 +221,11 @@ private fun Player(s: MusicSession, song: Song, close: () -> Unit) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Cover(song, Modifier.size(48.dp))
             Column(Modifier.weight(1f).padding(horizontal = 8.dp)) { Labels(song) }
+            if (s.ready || s.options.isNotEmpty()) QualityMenu(s)
             Heart(s, song)
             IconButton(close) { Icon(Icons.Rounded.KeyboardArrowDown, "收起播放器") }
         }
-        if (s.options.isNotEmpty()) {
-            var menu by remember(s.current) { mutableStateOf(false) }
-            Box {
-                TextButton({ menu = true }) { Text("音质 · ${qualityLabels[s.preferred] ?: "自动"} ▾") }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    (listOf("") + s.options).forEach { value ->
-                        DropdownMenuItem(text = { Text(qualityLabels[value] ?: "自动") },
-                            onClick = { s.selectQuality(value); menu = false })
-                    }
-                }
-            }
-            Text("下次播放生效", style = MaterialTheme.typography.bodySmall)
-        }
+        key(song.url) { Lyrics(s, song) }
         Slider(drag ?: s.position.toFloat(), { drag = it }, valueRange = 0f..s.duration.coerceAtLeast(1).toFloat(),
             enabled = s.ready && s.duration > 0, onValueChangeFinished = { drag?.let { s.seek(it.toInt()) }; drag = null })
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -240,8 +259,9 @@ private fun MusicPage(s: MusicSession) {
     val back = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
     val colors = MaterialTheme.colorScheme
     var panel by remember { mutableStateOf(false) }
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val platform = s.catalogPlatform
-    val directory = remember(platform) { PlatformCatalog(platform) }
+    val directory = remember(platform, s.selected, s.catalogRevision) { s.catalog() }
     var query by remember(directory.supported) { mutableStateOf("") }
     var tab by remember { mutableIntStateOf(0) }
     var online by remember(s.selected, s.source?.script?.active) {
@@ -303,7 +323,7 @@ private fun MusicPage(s: MusicSession) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Text(titles[tab], Modifier.weight(1f), fontWeight = FontWeight.Bold,
                                                 style = MaterialTheme.typography.headlineSmall)
-                                            TextButton({ choose(4) }) { Icon(Icons.Rounded.QueueMusic, null); Text(" 队列") }
+                                            TextButton({ choose(4) }) { Icon(Icons.Rounded.FormatListBulleted, null); Text(" 队列") }
                                         }
                                     }
                                     if (tab == 1) item {
@@ -324,7 +344,7 @@ private fun MusicPage(s: MusicSession) {
                                                 imeAction = androidx.compose.ui.text.input.ImeAction.Search),
                                             keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = {
                                                 if (browsing) { lookup = query.trim(); revision++ }
-                                                defaultKeyboardAction(androidx.compose.ui.text.input.ImeAction.Search)
+                                                focusManager.clearFocus()
                                             }),
                                             trailingIcon = { if (browsing) TextButton({ lookup = query.trim(); revision++ }) { Text("搜索") } },
                                             leadingIcon = { Icon(Icons.Rounded.Search, null) }, shape = CircleShape,
@@ -338,7 +358,7 @@ private fun MusicPage(s: MusicSession) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             val title = when {
                                                 !browsing -> "共"
-                                                lookup.isBlank() -> "${platformLabel(platform)}精选 ·"
+                                                lookup.isBlank() -> "${if (s.source?.provider == true) s.sourceName else platformLabel(platform)}精选 ·"
                                                 else -> "搜索结果 ·"
                                             }
                                             Text("$title ${rows.size} 首", Modifier.weight(1f), color = colors.onSurfaceVariant)
@@ -353,8 +373,8 @@ private fun MusicPage(s: MusicSession) {
                                             Icon(when (tab) {
                                                 2 -> Icons.Rounded.FavoriteBorder
                                                 3 -> Icons.Rounded.History
-                                                4 -> Icons.Rounded.QueueMusic
-                                                else -> Icons.Rounded.LibraryMusic
+                                                4 -> Icons.Rounded.FormatListBulleted
+                                                else -> Icons.Rounded.Album
                                             }, null, Modifier.size(46.dp), tint = colors.primary)
                                             Text(when {
                                                 browsing || query.isNotBlank() -> "没有匹配的歌曲"
@@ -436,7 +456,7 @@ private fun MusicNavigation(s: MusicSession, tab: Int, rail: Boolean, choose: (I
             }
         }
         entry(Icons.Rounded.PlayCircle, "推荐", 0) { choose(0) }
-        entry(Icons.Rounded.LibraryMusic, "曲库", 1) { choose(1) }
+        entry(Icons.Rounded.Album, "曲库", 1) { choose(1) }
         entry(Icons.Rounded.SwapHoriz, s.sourceName, -1, open)
         entry(Icons.Rounded.Favorite, "收藏", 2) { choose(2) }
         entry(Icons.Rounded.History, "历史", 3) { choose(3) }
@@ -482,6 +502,19 @@ private fun Sources(s: MusicSession, close: () -> Unit) {
         }
     }
     fun online(source: MusicSource) = load(source) { importSource(source.address, source.name, source.playlist) }
+    var notice by remember { mutableStateOf("") }
+    fun subscribe(url: String, select: Boolean) {
+        scope.launch {
+            busy = true
+            notice = "正在读取订阅…"
+            try { notice = s.subscribe(url, select) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                notice = if (e is SourceHttpError) "订阅请求失败（HTTP ${e.status}）"
+                    else "订阅导入失败，请检查 HTTPS 地址和 plugins 列表（${e.javaClass.simpleName}）。"
+            } finally { busy = false }
+        }
+    }
     fun script(link: String?, file: android.net.Uri? = null) {
         scope.launch {
             busy = true
@@ -490,7 +523,7 @@ private fun Sources(s: MusicSession, close: () -> Unit) {
                     if (file != null) readSourceText(requireNotNull(context.contentResolver.openInputStream(file)))
                     else downloadSource(requireNotNull(link))
                 }
-                val item = inspectScript(context, text, link)
+                val item = s.inspectMusicScript(text, link)
                 when {
                     s.sources.any { it.address == item.address && it.script == null } ->
                         s.error = "此地址已用作歌单或音频，请先移除原来源。"
@@ -529,12 +562,14 @@ private fun Sources(s: MusicSession, close: () -> Unit) {
                     tint = if (chosen) colors.primary else colors.onSurfaceVariant)
                 Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
                     Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
-                    Text(source?.script?.let { "JS v${it.version} · ${it.platforms.size} 个平台" }
+                    Text(if (source?.provider == true) "音乐插件 · ${source.script?.version}" else source?.script?.let { "JS v${it.version} · ${it.platforms.size} 个平台" }
                         ?: "${s.library.fromSource(id).size} 首", style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant)
                 }
                 if (source != null) {
-                    if (source.script != null && id.startsWith("https:", true)) IconButton({ script(id) }, enabled = !busy) {
+                    if (!source.script?.subscription.isNullOrEmpty()) IconButton({ subscribe(requireNotNull(source.script).subscription, false) }, enabled = !busy) {
+                        Icon(Icons.Rounded.Refresh, "刷新所属订阅")
+                    } else if (source.script != null && id.startsWith("https:", true)) IconButton({ script(id) }, enabled = !busy) {
                         Icon(Icons.Rounded.Refresh, "更新${source.name}")
                     }
                     if (source.playlist) IconButton({ online(source) }, enabled = !busy) {
@@ -545,7 +580,7 @@ private fun Sources(s: MusicSession, close: () -> Unit) {
                     }
                 }
             }
-            source?.script?.let { info ->
+            source?.script?.takeUnless { source.provider }?.let { info ->
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     info.platforms.forEach { platform ->
                         FilterChip(chosen && info.active == platform,
@@ -556,6 +591,7 @@ private fun Sources(s: MusicSession, close: () -> Unit) {
             }
         }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (notice.isNotBlank()) Text(notice, style = MaterialTheme.typography.bodySmall)
         option("", "全部音乐")
         option(LOCAL, "本地音乐")
         s.sources.forEach { option(it.address, it.name, it) }
@@ -569,7 +605,7 @@ private fun Sources(s: MusicSession, close: () -> Unit) {
             Icon(Icons.Rounded.FolderOpen, null); Text(" 导入本地音乐")
         }
     }
-    if (adding) SourceDialog(s.sources, { adding = false }, { link ->
+    if (adding) SourceDialog(s.sources, { adding = false }, { adding = false; subscribe(it, true) }, { link ->
         adding = false
         if (link != null) script(link)
         else try { jsPicker.launch(arrayOf("*/*")) }
@@ -585,18 +621,18 @@ private fun Sources(s: MusicSession, close: () -> Unit) {
 }
 
 @Composable
-private fun SourceDialog(sources: List<MusicSource>, close: () -> Unit, script: (String?) -> Unit, add: (MusicSource) -> Unit) {
+private fun SourceDialog(sources: List<MusicSource>, close: () -> Unit, subscribe: (String) -> Unit, script: (String?) -> Unit, add: (MusicSource) -> Unit) {
     var url by remember { mutableStateOf("") }
     var title by remember { mutableStateOf("") }
     var manualKind by remember { mutableIntStateOf(0) }
     val address = remember(url) { runCatching { onlineAddress(java.net.URI(""), url) }.getOrNull() }
     val detected = isScriptLink(address)
-    val kind = if (detected) 2 else manualKind
+    val kind = if (detected) 2 else if (subscriptionLink(url)) 3 else manualKind
     val validName = sourceNameAvailable(sources, url.trim(), title.trim())
     AlertDialog(onDismissRequest = close, title = { Text("添加音乐源") }, text = {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("歌单", "音频直链", "JS 脚本").forEachIndexed { i, label ->
+                listOf(0 to "歌单", 3 to "订阅", 2 to "JS 脚本", 1 to "音频直链").forEach { (i, label) ->
                     FilterChip(kind == i, { manualKind = i }, label = { Text(label) }, enabled = !detected || i == 2)
                 }
             }
@@ -604,7 +640,7 @@ private fun SourceDialog(sources: List<MusicSource>, close: () -> Unit, script: 
                 OutlinedButton({ script(null) }, Modifier.fillMaxWidth()) {
                     Icon(Icons.Rounded.FolderOpen, null); Text(" 选择本地 .js 文件")
                 }
-            } else {
+            } else if (kind != 3) {
                 OutlinedTextField(title, { title = it }, Modifier.fillMaxWidth(), label = { Text("音乐源名称") },
                     placeholder = { Text("例如：我的歌单") }, singleLine = true, isError = title.isNotBlank() && !validName)
                 if (title.isNotBlank() && !validName) Text("此名称已使用，请换一个名称", color = MaterialTheme.colorScheme.error)
@@ -612,6 +648,7 @@ private fun SourceDialog(sources: List<MusicSource>, close: () -> Unit, script: 
             OutlinedTextField(url, { url = it }, Modifier.fillMaxWidth(), label = { Text(if (kind == 2) "或粘贴 HTTPS 脚本地址" else "HTTPS 地址") }, singleLine = true,
                 isError = url.isNotBlank() && address == null)
             Text(when (kind) {
+                3 -> "MusicFree / 星海插件订阅。仅添加可信订阅，部分插件会明文请求公开目录。一次最多 24 个。"
                 0 -> "填写 M3U 或 JSON 歌单地址。JSON 支持 tracks 数组，每项需有 url。"
                 1 -> "填写可直接播放的音频地址，源名称也将作为歌曲名。"
                 else -> (if (detected) "已识别 JS 链接。" else "") +
@@ -620,7 +657,7 @@ private fun SourceDialog(sources: List<MusicSource>, close: () -> Unit, script: 
             Text("请勿填写带密码或令牌的地址。", style = MaterialTheme.typography.bodySmall)
         }
     }, confirmButton = { Button({
-        if (kind == 2) script(url.trim()) else add(MusicSource(url.trim(), title.trim(), kind == 0))
-    }, enabled = address != null && (kind == 2 || validName)) { Text("添加") } },
+        if (kind == 3) subscribe(url.trim()) else if (kind == 2) script(url.trim()) else add(MusicSource(url.trim(), title.trim(), kind == 0))
+    }, enabled = address != null && (kind >= 2 || validName)) { Text("添加") } },
         dismissButton = { TextButton(close) { Text("取消") } })
 }

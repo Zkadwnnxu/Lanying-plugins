@@ -27,9 +27,10 @@ internal fun MusicDiscovery(
     s: MusicSession, modifier: Modifier, choose: (Int) -> Unit, open: () -> Unit, showLibrary: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val platform = s.catalogPlatform
-    val catalog = remember(platform) { PlatformCatalog(platform) }
-    val label = if (platform.isEmpty()) s.sourceName else platformLabel(platform)
+    val catalog = remember(platform, s.selected, s.catalogRevision) { s.catalog() }
+    val label = if (platform.isEmpty() || s.source?.provider == true) s.sourceName else platformLabel(platform)
     var section by remember(catalog.supported) { mutableIntStateOf(0) }
     var text by remember { mutableStateOf("") }
     var query by remember { mutableStateOf("") }
@@ -43,13 +44,13 @@ internal fun MusicDiscovery(
     var remoteTracks by remember(catalog, s.selected) { mutableStateOf(emptyList<Song>()) }
     var lists by remember(catalog, s.selected) { mutableStateOf(emptyList<OnlineList>()) }
     var busy by remember(catalog, s.selected) { mutableStateOf(false) }
-    var failed by remember(catalog, s.selected) { mutableStateOf(false) }
+    var failed by remember(catalog, s.selected) { mutableStateOf<String?>(null) }
     val change: (Int) -> Unit = { section = it; detail = null }
     BackHandler(target != null || section != 0) { if (target != null) detail = null else change(0) }
     LaunchedEffect(catalog, s.selected, section, target, query, searchLists, refresh) {
         remoteTracks = emptyList()
         lists = emptyList()
-        failed = false
+        failed = null
         busy = false
         state.scrollToItem(0)
         if (!catalog.supported) return@LaunchedEffect
@@ -76,7 +77,7 @@ internal fun MusicDiscovery(
                 }
             }
         } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { failed = true }
+        catch (e: Exception) { failed = (e as? ScriptImportError)?.message ?: "目录加载失败" }
         finally { busy = false }
     }
     val tracks = when {
@@ -98,7 +99,7 @@ internal fun MusicDiscovery(
                     if (target != null) IconButton({ detail = null }) { Icon(Icons.Rounded.ArrowBack, "返回列表") }
                     Text(target?.name ?: names[section], Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
                     IconButton({ if (catalog.supported) change(3) else showLibrary() }) { Icon(Icons.Rounded.Search, "搜索歌曲") }
-                    IconButton({ choose(4) }) { Icon(Icons.Rounded.QueueMusic, "播放队列") }
+                    IconButton({ choose(4) }) { Icon(Icons.Rounded.FormatListBulleted, "播放队列") }
                 }
             }
             item {
@@ -114,7 +115,7 @@ internal fun MusicDiscovery(
                         placeholder = { Text("歌名、歌手或歌单") }, shape = RoundedCornerShape(18.dp),
                         keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
                         keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = {
-                            query = text.trim(); refresh++; defaultKeyboardAction(androidx.compose.ui.text.input.ImeAction.Search)
+                            query = text.trim(); refresh++; focusManager.clearFocus()
                         }),
                         trailingIcon = { TextButton({ query = text.trim(); refresh++ }) { Text("搜索") } })
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -185,7 +186,7 @@ internal fun MusicDiscovery(
                 }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 else if (!catalog.supported && platform.isNotEmpty()) Text("$label 暂未提供在线目录")
-                else if (failed) TextButton({ refresh++ }) { Text("加载失败，点击重试") }
+                else if (failed != null) TextButton({ refresh++ }) { Text("$failed · 点击重试") }
                 else if (lists.isEmpty() && tracks.isEmpty())
                     Text(if (section == 3 && query.isBlank()) "输入关键词搜索$label" else "暂无结果")
             }
@@ -227,7 +228,7 @@ internal fun MusicDiscovery(
                     }
                 }
                 if (local.isNotEmpty()) item {
-                    Shortcut("我的曲库", "${local.size} 首 · 本地与收藏", Icons.Rounded.LibraryMusic, Modifier.fillMaxWidth()) { showLibrary() }
+                    Shortcut("我的曲库", "${local.size} 首 · 本地与收藏", Icons.Rounded.Album, Modifier.fillMaxWidth()) { showLibrary() }
                 }
                 item {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -238,7 +239,7 @@ internal fun MusicDiscovery(
                 item {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(gap)) {
                         item {
-                            Shortcut("本地音乐", "${s.library.fromSource(LOCAL).size} 首", Icons.Rounded.LibraryMusic,
+                            Shortcut("本地音乐", "${s.library.fromSource(LOCAL).size} 首", Icons.Rounded.Album,
                                 Modifier.width(192.dp).height(84.dp)) { s.select(LOCAL); choose(1) }
                         }
                         items(collections, key = { it.address }) { source ->

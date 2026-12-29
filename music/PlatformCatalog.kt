@@ -7,7 +7,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 
-private val trackKey = Regex("lx:(wy|kg|kw|tx|mg):[a-zA-Z0-9_-]{1,128}")
+private val trackKey = Regex("lx:(wy|kg|kw|tx|mg|mf[0-9a-f]{16}):[a-zA-Z0-9_-]{1,128}")
 internal val Song.platform get() = trackKey.matchEntire(url)?.groupValues?.get(1)
 
 private fun JSONObject.text(vararg keys: String) = keys.asSequence()
@@ -62,7 +62,7 @@ internal class PlatformCatalog(private val platform: String) {
 
     private fun qq(module: String, method: String, vararg params: Pair<String, Any>): JSONObject {
         val payload = JSONObject().put("comm", JSONObject(mapOf("ct" to 20, "cv" to 1859, "format" to "json")))
-            .put("req", JSONObject().put("module", module).put("method", method).put("param", JSONObject(params.toMap())))
+            .put("req", JSONObject().put("module", module).put("method", method).put("param", JSONObject().apply { for ((key, value) in params) put(key, value) }))
         val body = RequestBody.create(MediaType.parse("application/json"), payload.toString())
         return metadata(Request.Builder().url("https://u.y.qq.com/cgi-bin/musicu.fcg").post(body).build())
             .getJSONObject("req").also { if (it.optInt("code") != 0) throw java.io.IOException("QQ 目录请求失败") }

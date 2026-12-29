@@ -15,12 +15,17 @@ import org.json.JSONObject
 import java.io.InputStream
 import kotlin.coroutines.resume
 
-internal val qualityLabels = mapOf("flac24bit" to "Hi-Res", "flac" to "无损", "320k" to "320 kbps", "128k" to "128 kbps")
+internal val qualityLabels = mapOf("master" to "Master", "atmos" to "Atmos", "dolby" to "Dolby", "flac24bit" to "Hi-Res",
+    "flac" to "无损", "320k" to "极高", "192k" to "192K", "128k" to "标准")
+internal fun providerOptions(list: JSONArray?): List<String> {
+    val keys = List(list?.length() ?: 0) { list?.optString(it) }.map { if (it == "hires") "flac24bit" else it }
+    return qualityLabels.keys.filter { it in keys }
+}
 internal fun qualityOptions(list: JSONArray?): List<String> =
     qualityLabels.keys.filter { key -> list != null && (0 until list.length()).any { list.optString(it) == key } }
 
-internal data class ScriptInfo(val version: String, val platforms: List<String>, val active: String) {
-    fun json() = JSONObject().put("version", version).put("platforms", JSONArray(platforms)).put("active", active)
+internal data class ScriptInfo(val version: String, val platforms: List<String>, val active: String, val subscription: String = "") {
+    fun json() = JSONObject().put("version", version).put("platforms", JSONArray(platforms)).put("active", active).put("subscription", subscription)
     val platformName get() = platformLabel(active)
 }
 
@@ -37,7 +42,7 @@ internal fun scriptInfo(data: JSONObject): ScriptInfo {
     val list = data.getJSONArray("platforms")
     val ids = List(list.length()) { list.getString(it) }.distinct()
     require(ids.size in 1..24 && ids.all { it.matches(Regex("[a-zA-Z0-9_-]{1,24}")) })
-    return ScriptInfo(data.getString("version"), ids, data.optString("active").takeIf { it in ids } ?: ids.first())
+    return ScriptInfo(data.getString("version"), ids, data.optString("active").takeIf { it in ids } ?: ids.first(), data.optString("subscription"))
 }
 
 // A single resolution may contact several services. Do not attribute a
@@ -64,6 +69,27 @@ internal class ResolutionFailures {
         if (!body.trimStart().startsWith("{")) return
         val code = try { JSONObject(body).optInt("code") } catch (_: org.json.JSONException) { return }
         if (code in 400..599) reasons += "业务码 $code"
+    }
+
+    fun providerMessage(action: String, failure: String): String {
+        val stage = when (action) {
+            "play" -> "播放解析"
+            "lyrics" -> "歌词加载"
+            "inspect" -> "插件检查"
+            "search", "searchLists" -> "搜索"
+            else -> "目录加载"
+        }
+        val reason = when (failure) {
+            "dependency" -> "插件依赖暂不支持"
+            "unsupported" -> "插件未提供此功能"
+            "empty" -> "插件未返回有效播放地址"
+            "size" -> "返回数据过大"
+            "protocol" -> "返回格式不正确"
+            "network", "http" -> "网络请求失败"
+            else -> "插件执行异常"
+        }
+        val detail = reasons.take(4).joinToString("、")
+        return "${stage}失败，$reason。" + if (detail.isEmpty()) "" else "请求记录：$detail。"
     }
 
     fun message(): String {
@@ -203,15 +229,21 @@ function inspect(text, meta, track) {
         const sources = data.sources || {};
         if (track) {
           const source = track.source, config = sources[source];
-          const quality = config && Array.isArray(config.qualitys) ? config.qualitys : [];
+          const declared = config && Array.isArray(config.qualitys) ? config.qualitys : [];
+          const quality = track.allowed?.length ? declared.filter(q=>track.allowed.includes(q)) : declared;
           const type = quality.includes(track.preferred) ? track.preferred : ['flac24bit','flac','320k','128k'].find(q=>quality.includes(q)) || quality[0] || '128k';
           setTimeout(async()=>{
             try {
-              if (!config || !config.actions.includes('musicUrl')) throw Error();
+              if (track.action === 'lyric') {
+                if (!config || !config.actions.includes('lyric')) return postMessage({lyric:''});
+                const value = await listeners.get('request')({source, action:'lyric', info:{musicInfo:track.musicInfo}});
+                return postMessage({lyric:typeof value === 'string' ? value : value?.lyric || value?.lrc || ''});
+              }
+              if (!config || !config.actions.includes('musicUrl') || (track.allowed?.length && !quality.includes(type))) throw Error();
               const info = {type, musicInfo:track.musicInfo};
               const answer = await listeners.get('request')({source, action:'musicUrl', info});
               const link = typeof answer === 'string' ? answer : answer && answer.url;
-              postMessage({options:quality, link:typeof link === 'string' ? link : ''});
+              postMessage({options:quality, requested:type, link:typeof link === 'string' ? link : ''});
             } catch (_) { postMessage({link:''}); }
           },0);
           return;
@@ -231,7 +263,8 @@ function inspect(text, meta, track) {
   worker.onmessage = e => {
     if (track) {
       const msg = e.data || {};
-      if (typeof msg.link === 'string') return finish({link:msg.link.slice(0,8193), options:Array.isArray(msg.options) ? msg.options.filter(q=>typeof q === 'string' && q.length<20).slice(0,16) : []});
+      if (track.action === 'lyric' && typeof msg.lyric === 'string') return finish({lyric:msg.lyric.slice(0,120000)});
+      if (typeof msg.link === 'string') return finish({link:msg.link.slice(0,8193), requested:typeof msg.requested==='string'?msg.requested.slice(0,20):'', options:Array.isArray(msg.options) ? msg.options.filter(q=>typeof q === 'string' && q.length<20).slice(0,16) : []});
       if (Number.isInteger(msg.id) && typeof msg.url === 'string' && pending.length < 8) {
         const data = JSON.stringify(msg);
         if (data.length < 65536) pending.push(msg);
@@ -251,12 +284,17 @@ internal suspend fun inspectScript(context: Context, text: String, link: String?
     scriptSource(text, runWorker(context, text, null), link)
 
 internal suspend fun resolveTrack(context: Context, text: String, song: Song,
-    preferred: String = "", onOptions: (List<String>) -> Unit = {}): String =
+    preferred: String = "", onOptions: (List<String>, String) -> Unit = { _, _ -> }): String =
     runWorker(context, text, lxInput(song).put("preferred", preferred), onOptions)
 
-private suspend fun runWorker(context: Context, text: String, track: JSONObject?, onOptions: (List<String>) -> Unit = {}): String =
+internal suspend fun runWorker(context: Context, text: String, track: JSONObject?, onOptions: (List<String>, String) -> Unit = { _, _ -> }, provider: Boolean = false): String =
     withContext(Dispatchers.Main) {
-        val meta = metadata(text)
+        val meta = if (!provider) metadata(text) else withContext(Dispatchers.IO) {
+            val crypto = try {
+                context.assets.open("js/lib/crypto-js.js").bufferedReader().use { it.readText() }
+            } catch (_: java.io.FileNotFoundException) { "" }
+            JSONObject().put("crypto", crypto)
+        }
         val view = WebView(context)
         try {
             view.settings.apply {
@@ -272,12 +310,13 @@ private suspend fun runWorker(context: Context, text: String, track: JSONObject?
                             if (ready.isActive) ready.resume(Unit)
                         }
                     }
-                    view.loadData(Base64.encodeToString(BOOT.toByteArray(), Base64.NO_WRAP), "text/html", "base64")
+                    view.loadData(Base64.encodeToString((if (provider) PROVIDER_BOOT else BOOT).toByteArray(), Base64.NO_WRAP), "text/html", "base64")
                 }
                 view.evaluateJavascript("inspect(" + JSONObject.quote(text) + "," + meta + "," + track + ")", null)
                 var value = "null"
                 var requests = 0
                 val failures = ResolutionFailures()
+                val probeQuality = mutableMapOf<String, String>()
                 while (value == "null") {
                     delay(80)
                     value = suspendCancellableCoroutine { pending ->
@@ -286,8 +325,23 @@ private suspend fun runWorker(context: Context, text: String, track: JSONObject?
                     if (track == null || value == "null") continue
                     if (!value.startsWith("{")) throw ScriptImportError("音源执行失败，请检查脚本兼容性。")
                     val msg = JSONObject(value)
-                    if (msg.has("link")) {
-                        onOptions(qualityOptions(msg.optJSONArray("options")))
+                    if (!provider && track.optString("action") == "lyric" && msg.has("lyric")) break
+                    if (provider && msg.has("result")) {
+                        val result = msg.getJSONObject("result")
+                        if (track.optString("action") == "play" && result.optJSONObject("prepared") == null &&
+                            (result.opt("url") as? String).isNullOrBlank()) {
+                            throw ScriptImportError(failures.providerMessage("play", "empty"))
+                        }
+                        result.remove("probeQuality")
+                        probeQuality[result.optString("url")]?.let { result.put("probeQuality", it) }
+                        value = result.toString()
+                        break
+                    }
+                    if (provider && msg.has("failed")) throw ScriptImportError(
+                        failures.providerMessage(track.optString("action"), msg.optString("failed"))
+                    )
+                    if (!provider && msg.has("link")) {
+                        onOptions(qualityOptions(msg.optJSONArray("options")), msg.optString("requested"))
                         val url = msg.optString("link")
                         if (url.isBlank()) throw ScriptImportError(failures.message())
                         value = withContext(Dispatchers.IO) { checkedPlaybackUrl(scriptEndpoint(url)) }
@@ -295,7 +349,7 @@ private suspend fun runWorker(context: Context, text: String, track: JSONObject?
                     }
                     if (++requests > 12) throw ScriptImportError("音源请求次数超限。")
                     val reply = try {
-                        withContext(Dispatchers.IO) { scriptRequest(msg) }.also {
+                        withContext(Dispatchers.IO) { if (provider) providerRequest(msg, track.optString("action") == "play") else scriptRequest(msg) }.also {
                             failures.response(it.optInt("statusCode"), it.optString("body"))
                         }
                     } catch (e: CancellationException) { throw e }
@@ -304,6 +358,7 @@ private suspend fun runWorker(context: Context, text: String, track: JSONObject?
                         null
                     }
                     if (reply != null) {
+                        (reply.remove("probeQuality") as? String)?.let { probeQuality[msg.getString("url")] = it }
                         val wait = retryDelaySeconds(reply)
                         if (wait > 0) throw SourceLimited(wait)
                     }
