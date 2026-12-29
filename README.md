@@ -2,7 +2,10 @@
 
 应用默认读取 [market/catalog.json](market/catalog.json)。音乐扩展源码位于 music，使用 Koreplay 的 MobileExtension API。目录元数据来自 [Koreplay-site](https://github.com/ingriddaleusag-dotcom/Koreplay-site)，不包含上游安装包。
 
-发布时将经过审核、使用澜映发布密钥签名的安装包放到 market/packages/插件ID/版本/架构/ 下。保留历史版本。使用 Python 3.11 或更新版本运行以下命令。
+发布时将已通过兼容性检查的两份签名插件放入仓库外的同一目录。以音乐为例，使用 Python 3.11 或更新版本运行以下命令。
+
+    python -m pip install cryptography
+    python -B catalog.py --stage music ../signed
 
     python -B -m unittest -v
     python -B catalog.py
@@ -11,7 +14,7 @@
 
 ## 音乐
 
-音乐 1.2.0 使用应用主题。横屏点左侧双箭头下的当前源，竖屏点底部对应按钮，或从「设置 → 内容源 → 音乐配置」进入同一个列表。选择后自动记住，下次打开沿用。切源保留正在播放的队列，点击新源中的歌曲或「播放全部」可替换队列。
+音乐使用应用主题。横屏点左侧双箭头下的当前源，竖屏点底部对应按钮，或从「设置 → 内容源 → 音乐配置」进入同一个列表。选择后自动记住，下次打开沿用。切源保留正在播放的队列，点击新源中的歌曲或「播放全部」可替换队列。
 
 - 「本地音乐」显示通过系统文件选择器导入的音频。「全部音乐」同时保留旧版本导入的在线歌曲。
 - 「添加音乐源」支持自行命名的 HTTPS 音频直链、M3U 和 JSON 歌单。名称仅用于标记来源，不能代替平台授权或将分享页转换为音频。仅添加有权访问的内容，地址保存在本机，请勿填写凭据。

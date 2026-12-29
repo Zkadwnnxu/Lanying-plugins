@@ -1,0 +1,26 @@
+name: Verify public plugins
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check public inventory
+        run: |
+          if git ls-files | grep -Ei '\.(apk|aab|jks|p12|keystore|pem|key)$|(^|/)keystore\.properties$'; then
+            exit 1
+          fi
+          python -m pip install --only-binary=:all: 'cryptography>=43,<47'
+          python -B -m unittest -v
+          python -B catalog.py
+          git diff --exit-code -- market/catalog.json

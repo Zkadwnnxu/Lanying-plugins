@@ -27,6 +27,7 @@ internal fun MusicDiscovery(
     s: MusicSession, modifier: Modifier, choose: (Int) -> Unit, open: () -> Unit, showLibrary: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val platform = s.catalogPlatform
     val catalog = remember(platform, s.selected, s.catalogRevision) { s.catalog() }
     val label = if (platform.isEmpty() || s.source?.provider == true) s.sourceName else platformLabel(platform)
@@ -98,7 +99,7 @@ internal fun MusicDiscovery(
                     if (target != null) IconButton({ detail = null }) { Icon(Icons.Rounded.ArrowBack, "返回列表") }
                     Text(target?.name ?: names[section], Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
                     IconButton({ if (catalog.supported) change(3) else showLibrary() }) { Icon(Icons.Rounded.Search, "搜索歌曲") }
-                    IconButton({ choose(4) }) { Icon(Icons.Rounded.QueueMusic, "播放队列") }
+                    IconButton({ choose(4) }) { Icon(Icons.Rounded.FormatListBulleted, "播放队列") }
                 }
             }
             item {
@@ -114,7 +115,7 @@ internal fun MusicDiscovery(
                         placeholder = { Text("歌名、歌手或歌单") }, shape = RoundedCornerShape(18.dp),
                         keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
                         keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = {
-                            query = text.trim(); refresh++; defaultKeyboardAction(androidx.compose.ui.text.input.ImeAction.Search)
+                            query = text.trim(); refresh++; focusManager.clearFocus()
                         }),
                         trailingIcon = { TextButton({ query = text.trim(); refresh++ }) { Text("搜索") } })
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -227,7 +228,7 @@ internal fun MusicDiscovery(
                     }
                 }
                 if (local.isNotEmpty()) item {
-                    Shortcut("我的曲库", "${local.size} 首 · 本地与收藏", Icons.Rounded.LibraryMusic, Modifier.fillMaxWidth()) { showLibrary() }
+                    Shortcut("我的曲库", "${local.size} 首 · 本地与收藏", Icons.Rounded.Album, Modifier.fillMaxWidth()) { showLibrary() }
                 }
                 item {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -238,7 +239,7 @@ internal fun MusicDiscovery(
                 item {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(gap)) {
                         item {
-                            Shortcut("本地音乐", "${s.library.fromSource(LOCAL).size} 首", Icons.Rounded.LibraryMusic,
+                            Shortcut("本地音乐", "${s.library.fromSource(LOCAL).size} 首", Icons.Rounded.Album,
                                 Modifier.width(192.dp).height(84.dp)) { s.select(LOCAL); choose(1) }
                         }
                         items(collections, key = { it.address }) { source ->

@@ -259,6 +259,7 @@ private fun MusicPage(s: MusicSession) {
     val back = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
     val colors = MaterialTheme.colorScheme
     var panel by remember { mutableStateOf(false) }
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val platform = s.catalogPlatform
     val directory = remember(platform, s.selected, s.catalogRevision) { s.catalog() }
     var query by remember(directory.supported) { mutableStateOf("") }
@@ -322,7 +323,7 @@ private fun MusicPage(s: MusicSession) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Text(titles[tab], Modifier.weight(1f), fontWeight = FontWeight.Bold,
                                                 style = MaterialTheme.typography.headlineSmall)
-                                            TextButton({ choose(4) }) { Icon(Icons.Rounded.QueueMusic, null); Text(" 队列") }
+                                            TextButton({ choose(4) }) { Icon(Icons.Rounded.FormatListBulleted, null); Text(" 队列") }
                                         }
                                     }
                                     if (tab == 1) item {
@@ -343,7 +344,7 @@ private fun MusicPage(s: MusicSession) {
                                                 imeAction = androidx.compose.ui.text.input.ImeAction.Search),
                                             keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = {
                                                 if (browsing) { lookup = query.trim(); revision++ }
-                                                defaultKeyboardAction(androidx.compose.ui.text.input.ImeAction.Search)
+                                                focusManager.clearFocus()
                                             }),
                                             trailingIcon = { if (browsing) TextButton({ lookup = query.trim(); revision++ }) { Text("搜索") } },
                                             leadingIcon = { Icon(Icons.Rounded.Search, null) }, shape = CircleShape,
@@ -372,8 +373,8 @@ private fun MusicPage(s: MusicSession) {
                                             Icon(when (tab) {
                                                 2 -> Icons.Rounded.FavoriteBorder
                                                 3 -> Icons.Rounded.History
-                                                4 -> Icons.Rounded.QueueMusic
-                                                else -> Icons.Rounded.LibraryMusic
+                                                4 -> Icons.Rounded.FormatListBulleted
+                                                else -> Icons.Rounded.Album
                                             }, null, Modifier.size(46.dp), tint = colors.primary)
                                             Text(when {
                                                 browsing || query.isNotBlank() -> "没有匹配的歌曲"
@@ -455,7 +456,7 @@ private fun MusicNavigation(s: MusicSession, tab: Int, rail: Boolean, choose: (I
             }
         }
         entry(Icons.Rounded.PlayCircle, "推荐", 0) { choose(0) }
-        entry(Icons.Rounded.LibraryMusic, "曲库", 1) { choose(1) }
+        entry(Icons.Rounded.Album, "曲库", 1) { choose(1) }
         entry(Icons.Rounded.SwapHoriz, s.sourceName, -1, open)
         entry(Icons.Rounded.Favorite, "收藏", 2) { choose(2) }
         entry(Icons.Rounded.History, "历史", 3) { choose(3) }
