@@ -164,13 +164,19 @@ internal class MusicSession(private val context: Context) {
 
     fun select(id: String) {
         if (id == selected) return
+        cancelPendingResolution()
         selected = id
         prefs.edit().putString("selected", id).apply()
+    }
+
+    private fun cancelPendingResolution() {
+        if (player == null && resolving?.isActive == true) stop()
     }
 
     fun selectPlatform(item: MusicSource, platform: String) {
         val profile = requireNotNull(item.script)
         require(platform in profile.platforms)
+        if (selected != item.address || profile.active != platform) cancelPendingResolution()
         sources = sources.map { if (it.address == item.address) it.copy(script = profile.copy(active = platform)) else it }
         selected = item.address
         prefs.edit().putString("sources", JSONArray(sources.map { it.json() }).toString())
@@ -379,7 +385,6 @@ internal class MusicSession(private val context: Context) {
         ((result.opt("probeQuality") as? String) ?: qualityLabels[reported])?.let(onDetected)
         onOptions(providerOptions(result.optJSONArray("options")), reported ?: result.optString("requested"))
         val url = result.optString("url")
-        if (url.isBlank()) throw ScriptImportError("插件没有返回播放地址。")
         return withContext(Dispatchers.IO) { checkedPlaybackUrl(url) }
     }
 

@@ -71,6 +71,27 @@ internal class ResolutionFailures {
         if (code in 400..599) reasons += "业务码 $code"
     }
 
+    fun providerMessage(action: String, failure: String): String {
+        val stage = when (action) {
+            "play" -> "播放解析"
+            "lyrics" -> "歌词加载"
+            "inspect" -> "插件检查"
+            "search", "searchLists" -> "搜索"
+            else -> "目录加载"
+        }
+        val reason = when (failure) {
+            "dependency" -> "插件依赖暂不支持"
+            "unsupported" -> "插件未提供此功能"
+            "empty" -> "插件未返回有效播放地址"
+            "size" -> "返回数据过大"
+            "protocol" -> "返回格式不正确"
+            "network", "http" -> "网络请求失败"
+            else -> "插件执行异常"
+        }
+        val detail = reasons.take(4).joinToString("、")
+        return "${stage}失败，$reason。" + if (detail.isEmpty()) "" else "请求记录：$detail。"
+    }
+
     fun message(): String {
         val detail = reasons.take(4).joinToString("、")
         return if (detail.isEmpty()) "音源未返回地址，请检查曲目授权或切换音源。"
@@ -307,17 +328,18 @@ internal suspend fun runWorker(context: Context, text: String, track: JSONObject
                     if (!provider && track.optString("action") == "lyric" && msg.has("lyric")) break
                     if (provider && msg.has("result")) {
                         val result = msg.getJSONObject("result")
+                        if (track.optString("action") == "play" && result.optJSONObject("prepared") == null &&
+                            (result.opt("url") as? String).isNullOrBlank()) {
+                            throw ScriptImportError(failures.providerMessage("play", "empty"))
+                        }
                         result.remove("probeQuality")
                         probeQuality[result.optString("url")]?.let { result.put("probeQuality", it) }
                         value = result.toString()
                         break
                     }
-                    if (provider && msg.has("failed")) throw ScriptImportError(when (msg.optString("failed")) {
-                        "dependency" -> "插件依赖暂不支持。"
-                        "unsupported" -> "此插件未提供该功能。"
-                        "network", "http" -> "插件目录请求失败。"
-                        else -> "插件运行失败，请检查插件版本。"
-                    })
+                    if (provider && msg.has("failed")) throw ScriptImportError(
+                        failures.providerMessage(track.optString("action"), msg.optString("failed"))
+                    )
                     if (!provider && msg.has("link")) {
                         onOptions(qualityOptions(msg.optJSONArray("options")), msg.optString("requested"))
                         val url = msg.optString("link")

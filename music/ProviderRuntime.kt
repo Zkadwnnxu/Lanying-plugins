@@ -121,12 +121,13 @@ async function invoke(job) {
       if(prepared?.protocol==="lx")return {prepared,options,direct:!!h.media.resolve};
     }
     const media=h?await h.media.resolve({entity,quality},sdk):await plugin.getMediaSource(entity,quality);
-    return {url:typeof media==="string"?media:media?.url,options,requested:quality==="hires"?"flac24bit":quality,reported:media?.quality};
+    const url=[media,media?.url,media?.data?.url].find(v=>typeof v==="string" && v.trim());
+    return {url:url?.trim()||"",options,requested:quality==="hires"?"flac24bit":quality,reported:media?.quality??media?.data?.quality};
   }
   default:throw Error("unsupported");
  }
 }
-invoke(INPUT).then(value=>postMessage({result:value})).catch(e=>postMessage({failed:["unsupported","dependency","network","http"].includes(e.message)?e.message:"plugin"}));
+invoke(INPUT).then(value=>postMessage({result:value})).catch(e=>postMessage({failed:["unsupported","dependency","network","http"].includes(e?.message)?e.message:"plugin"}));
 """
 
 internal val PROVIDER_BOOT = """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; worker-src blob:; script-src 'unsafe-inline' 'unsafe-eval' blob:">
