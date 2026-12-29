@@ -29,6 +29,7 @@ async function invoke(job) {
     return {status:reply.statusCode,body,headers:reply.headers};
  };
  const C=self.CryptoJS;
+ if(!C?.enc?.Hex || typeof C.MD5!=="function" || !C.AES) throw Error("runtime");
  const words=s=>C.enc.Hex.parse(s);
  const hex=b=>Array.from(b,x=>x.toString(16).padStart(2,"0")).join("");
  const enc=k=>({utf8:C.enc.Utf8,base64:C.enc.Base64,hex:C.enc.Hex,latin1:C.enc.Latin1})[(k||"utf8").toLowerCase().replace("-","")];
@@ -127,7 +128,7 @@ async function invoke(job) {
   default:throw Error("unsupported");
  }
 }
-invoke(INPUT).then(value=>postMessage({result:value})).catch(e=>postMessage({failed:["unsupported","dependency","network","http"].includes(e?.message)?e.message:"plugin"}));
+invoke(INPUT).then(value=>postMessage({result:value})).catch(e=>postMessage({failed:["runtime","unsupported","dependency","network","http"].includes(e?.message)?e.message:"plugin"}));
 """
 
 internal val PROVIDER_BOOT = """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; worker-src blob:; script-src 'unsafe-inline' 'unsafe-eval' blob:">
@@ -141,7 +142,7 @@ function inspect(text,libs,job){
  const url=URL.createObjectURL(new Blob([libs.crypto,"\nconst INPUT=",JSON.stringify(job),";\n",template],{type:"text/javascript"}));
  worker=new Worker(url);
  const end=r=>{worker.terminate();URL.revokeObjectURL(url);result=r};
- worker.onerror=()=>end({failed:"plugin"});
+ worker.onerror=()=>end({failed:"worker"});
  worker.onmessage=e=>{
    const m=e.data||{};
    try{

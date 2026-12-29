@@ -80,6 +80,8 @@ internal class ResolutionFailures {
             else -> "目录加载"
         }
         val reason = when (failure) {
+            "runtime" -> "音乐运行库未就绪，请更新音乐插件"
+            "worker" -> "无法启动插件脚本"
             "dependency" -> "插件依赖暂不支持"
             "unsupported" -> "插件未提供此功能"
             "empty" -> "插件未返回有效播放地址"
@@ -287,13 +289,15 @@ internal suspend fun resolveTrack(context: Context, text: String, song: Song,
     preferred: String = "", onOptions: (List<String>, String) -> Unit = { _, _ -> }): String =
     runWorker(context, text, lxInput(song).put("preferred", preferred), onOptions)
 
+internal val providerCrypto by lazy {
+    val bytes = java.util.Base64.getDecoder().decode(MusicRuntimeData.encoded())
+    java.util.zip.GZIPInputStream(java.io.ByteArrayInputStream(bytes)).bufferedReader().use { it.readText() }
+}
+
 internal suspend fun runWorker(context: Context, text: String, track: JSONObject?, onOptions: (List<String>, String) -> Unit = { _, _ -> }, provider: Boolean = false): String =
     withContext(Dispatchers.Main) {
         val meta = if (!provider) metadata(text) else withContext(Dispatchers.IO) {
-            val crypto = try {
-                context.assets.open("js/lib/crypto-js.js").bufferedReader().use { it.readText() }
-            } catch (_: java.io.FileNotFoundException) { "" }
-            JSONObject().put("crypto", crypto)
+            JSONObject().put("crypto", providerCrypto)
         }
         val view = WebView(context)
         try {
