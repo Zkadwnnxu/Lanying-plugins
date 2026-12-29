@@ -198,15 +198,17 @@ private fun Player(s: MusicSession, song: Song, close: () -> Unit) {
         if (s.options.isNotEmpty()) {
             var menu by remember(s.current) { mutableStateOf(false) }
             Box {
-                TextButton({ menu = true }) { Text("音质 · ${qualityLabels[s.preferred] ?: "自动"} ▾") }
+                TextButton({ menu = true }) { Text("音质 · ${s.currentQuality} ▾") }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     (listOf("") + s.options).forEach { value ->
-                        DropdownMenuItem(text = { Text(qualityLabels[value] ?: "自动") },
+                        DropdownMenuItem(text = { Text(qualityLabels[value] ?: "优先最高音质") },
                             onClick = { s.selectQuality(value); menu = false })
                     }
                 }
             }
-            Text("下次播放生效", style = MaterialTheme.typography.bodySmall)
+            Text("下次播放 · ${qualityLabels[s.preferred] ?: "优先最高音质"}", style = MaterialTheme.typography.bodySmall)
+        } else if (s.ready) {
+            Text("音质 · ${s.currentQuality}", style = MaterialTheme.typography.bodySmall)
         }
         Slider(drag ?: s.position.toFloat(), { drag = it }, valueRange = 0f..s.duration.coerceAtLeast(1).toFloat(),
             enabled = s.ready && s.duration > 0, onValueChangeFinished = { drag?.let { s.seek(it.toInt()) }; drag = null })

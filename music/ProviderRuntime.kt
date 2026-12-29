@@ -111,7 +111,7 @@ async function invoke(job) {
       if(prepared?.protocol==="lx")return {prepared};
     }
     const media=h?await h.media.resolve({entity,quality},sdk):await plugin.getMediaSource(entity,quality);
-    return {url:typeof media==="string"?media:media?.url,options};
+    return {url:typeof media==="string"?media:media?.url,options,requested:quality};
   }
   default:throw Error("unsupported");
  }

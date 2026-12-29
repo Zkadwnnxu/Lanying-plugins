@@ -48,6 +48,9 @@ internal class MusicSession(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var resolving: Job? = null
     private var queueResolver: MusicSource? = null
+    var currentQuality by mutableStateOf("未知")
+        private set
+    private var requestedQuality = ""
     var options by mutableStateOf(emptyList<String>())
         private set
     var preferred by mutableStateOf("")
@@ -260,7 +263,7 @@ internal class MusicSession(private val context: Context) {
         return JSONObject(runWorker(context, scriptText(source), track)).optString("lyric")
     }
 
-    private suspend fun providerPlayback(script: String, item: Song, onOptions: (List<String>) -> Unit): String {
+    private suspend fun providerPlayback(script: String, item: Song, onOptions: (List<String>, String) -> Unit): String {
         val job = JSONObject().put("action","play").put("entity",JSONObject(item.identifiers.getValue("entity")))
             .put("quality", preferred)
         val result = providerCall(context, script, job)
@@ -274,7 +277,7 @@ internal class MusicSession(private val context: Context) {
             return runWorker(context, scriptText(lx), JSONObject().put("source", platform)
                 .put("musicInfo", prepared.getJSONObject("musicInfo")).put("preferred", preferred), onOptions)
         }
-        onOptions(qualityOptions(result.optJSONArray("options")))
+        onOptions(qualityOptions(result.optJSONArray("options")), result.optString("requested"))
         val url = result.optString("url")
         if (url.isBlank()) throw ScriptImportError("插件没有返回播放地址。")
         return withContext(Dispatchers.IO) { checkedPlaybackUrl(url) }
@@ -331,9 +334,10 @@ internal class MusicSession(private val context: Context) {
                 }
                 val key = qualityKey(resolver, item)
                 preferred = prefs.getString(key, "").orEmpty()
-                val updateOptions: (List<String>) -> Unit = {
-                    options = it
-                    if (preferred !in it) preferred = ""
+                val updateOptions: (List<String>, String) -> Unit = { choices, requested ->
+                    options = choices
+                    requestedQuality = requested
+                    if (preferred !in choices) preferred = ""
                 }
                 val address = if (resolver.provider) providerPlayback(script, item, updateOptions)
                     else resolveTrack(context, script, item, preferred, updateOptions)
@@ -359,8 +363,14 @@ internal class MusicSession(private val context: Context) {
         mp.setOnPreparedListener {
             if (it !== player) return@setOnPreparedListener
             duration = it.duration.coerceAtLeast(0)
+            currentQuality = playbackQuality(it, requestedQuality)
             ready = true
             toggle()
+            scope.launch {
+                val local = withContext(Dispatchers.IO) { localQuality(context, Uri.parse(address)) }
+                if (local == null) delay(700)
+                if (mp === player) currentQuality = local ?: playbackQuality(mp, requestedQuality)
+            }
             if (playing) song?.let { item ->
                 rememberTrack(item) { it.copy(played = System.currentTimeMillis(), duration = duration) }
             }
@@ -414,6 +424,8 @@ internal class MusicSession(private val context: Context) {
         old?.release()
         audio.abandonAudioFocusRequest(focus)
         current = null
+        currentQuality = "未知"
+        requestedQuality = ""
         ready = false
         playing = false
         duration = 0

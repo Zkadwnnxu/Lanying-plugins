@@ -216,7 +216,7 @@ function inspect(text, meta, track) {
               const info = {type, musicInfo:track.musicInfo};
               const answer = await listeners.get('request')({source, action:'musicUrl', info});
               const link = typeof answer === 'string' ? answer : answer && answer.url;
-              postMessage({options:quality, link:typeof link === 'string' ? link : ''});
+              postMessage({options:quality, requested:type, link:typeof link === 'string' ? link : ''});
             } catch (_) { postMessage({link:''}); }
           },0);
           return;
@@ -237,7 +237,7 @@ function inspect(text, meta, track) {
     if (track) {
       const msg = e.data || {};
       if (track.action === 'lyric' && typeof msg.lyric === 'string') return finish({lyric:msg.lyric.slice(0,120000)});
-      if (typeof msg.link === 'string') return finish({link:msg.link.slice(0,8193), options:Array.isArray(msg.options) ? msg.options.filter(q=>typeof q === 'string' && q.length<20).slice(0,16) : []});
+      if (typeof msg.link === 'string') return finish({link:msg.link.slice(0,8193), requested:typeof msg.requested==='string'?msg.requested.slice(0,20):'', options:Array.isArray(msg.options) ? msg.options.filter(q=>typeof q === 'string' && q.length<20).slice(0,16) : []});
       if (Number.isInteger(msg.id) && typeof msg.url === 'string' && pending.length < 8) {
         const data = JSON.stringify(msg);
         if (data.length < 65536) pending.push(msg);
@@ -257,10 +257,10 @@ internal suspend fun inspectScript(context: Context, text: String, link: String?
     scriptSource(text, runWorker(context, text, null), link)
 
 internal suspend fun resolveTrack(context: Context, text: String, song: Song,
-    preferred: String = "", onOptions: (List<String>) -> Unit = {}): String =
+    preferred: String = "", onOptions: (List<String>, String) -> Unit = { _, _ -> }): String =
     runWorker(context, text, lxInput(song).put("preferred", preferred), onOptions)
 
-internal suspend fun runWorker(context: Context, text: String, track: JSONObject?, onOptions: (List<String>) -> Unit = {}, provider: Boolean = false): String =
+internal suspend fun runWorker(context: Context, text: String, track: JSONObject?, onOptions: (List<String>, String) -> Unit = { _, _ -> }, provider: Boolean = false): String =
     withContext(Dispatchers.Main) {
         val meta = if (!provider) metadata(text) else withContext(Dispatchers.IO) {
             val crypto = try {
@@ -309,7 +309,7 @@ internal suspend fun runWorker(context: Context, text: String, track: JSONObject
                         else -> "插件运行失败，请检查插件版本。"
                     })
                     if (!provider && msg.has("link")) {
-                        onOptions(qualityOptions(msg.optJSONArray("options")))
+                        onOptions(qualityOptions(msg.optJSONArray("options")), msg.optString("requested"))
                         val url = msg.optString("link")
                         if (url.isBlank()) throw ScriptImportError(failures.message())
                         value = withContext(Dispatchers.IO) { checkedPlaybackUrl(scriptEndpoint(url)) }
