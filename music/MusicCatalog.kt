@@ -16,7 +16,7 @@ internal fun subscriptionEntries(text: String): List<SubscriptionEntry> {
     require(rows.length() in 1..24)
     return List(rows.length()) { index ->
         val row = rows.getJSONObject(index)
-        val address = lxEndpoint(row.getString("url").trim())
+        val address = lxEndpoint(scriptDownloadLink(row.getString("url")))
         val name = row.getString("name").trim()
         require(name.length in 1..48)
         SubscriptionEntry(name, address, row.optString("version").take(32))

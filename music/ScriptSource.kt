@@ -51,14 +51,7 @@ internal class ResolutionFailures {
     private val reasons = linkedSetOf<String>()
 
     fun connection(error: Exception) {
-        reasons += when (error) {
-            is javax.net.ssl.SSLPeerUnverifiedException -> "服务器证书与域名不匹配"
-            is javax.net.ssl.SSLException -> "安全连接失败"
-            is java.net.UnknownHostException -> "域名解析失败或地址受限"
-            is java.net.SocketTimeoutException -> "连接超时"
-            is IllegalArgumentException -> "请求地址或格式受限"
-            else -> "网络请求失败"
-        }
+        reasons += networkReason(error)
     }
 
     fun response(status: Int, body: String) {
@@ -80,7 +73,12 @@ internal class ResolutionFailures {
             else -> "目录加载"
         }
         val reason = when (failure) {
+            "timeout" -> "等待插件响应超时，请稍后重试"
             "runtime" -> "音乐运行库未就绪，请更新音乐插件"
+            "TypeError" -> "脚本调用或数据类型不匹配"
+            "ReferenceError" -> "脚本引用了未定义的接口或变量"
+            "SyntaxError" -> "脚本或返回数据存在语法错误"
+            "RangeError" -> "脚本参数超出范围"
             "worker" -> "无法启动插件脚本"
             "dependency" -> "插件依赖暂不支持"
             "unsupported" -> "插件未提供此功能"
@@ -91,6 +89,9 @@ internal class ResolutionFailures {
             else -> "插件执行异常"
         }
         val detail = reasons.take(4).joinToString("、")
+        if (failure == "network" || failure == "http") {
+            return "${stage}失败，" + (if (detail.isEmpty()) reason else detail) + "。"
+        }
         return "${stage}失败，$reason。" + if (detail.isEmpty()) "" else "请求记录：$detail。"
     }
 
@@ -102,6 +103,10 @@ internal class ResolutionFailures {
 }
 
 internal class SourceLimited(val seconds: Long) : Exception()
+
+internal fun retryableReply(reply: JSONObject): Boolean =
+    transientStatus(reply.optInt("statusCode")) && reply.optJSONObject("headers")?.has("retry-after") != true &&
+        retryDelaySeconds(reply) == 0L
 
 internal fun retryDelaySeconds(reply: JSONObject): Long {
     val status = reply.optInt("statusCode")
@@ -307,7 +312,7 @@ internal suspend fun runWorker(context: Context, text: String, track: JSONObject
                 allowFileAccess = false
                 javaScriptEnabled = true
             }
-            val ids = withTimeoutOrNull(if (track == null) 6000L else 30000L) {
+            val ids = withTimeoutOrNull(if (track == null) 6000L else 40000L) {
                 suspendCancellableCoroutine { ready ->
                     view.webViewClient = object : WebViewClient() {
                         override fun onPageFinished(view: WebView, url: String) {
@@ -351,9 +356,15 @@ internal suspend fun runWorker(context: Context, text: String, track: JSONObject
                         value = withContext(Dispatchers.IO) { checkedPlaybackUrl(scriptEndpoint(url)) }
                         break
                     }
-                    if (++requests > 12) throw ScriptImportError("音源请求次数超限。")
+                    if (requests >= 12) throw ScriptImportError("音源请求次数超限。")
                     val reply = try {
-                        withContext(Dispatchers.IO) { if (provider) providerRequest(msg, track.optString("action") == "play") else scriptRequest(msg) }.also {
+                        val get = (msg.optJSONObject("options")?.optString("method", "GET") ?: "GET").equals("GET", true)
+                        withContext(Dispatchers.IO) {
+                            musicRead(get && requests < 11, ::retryableReply) {
+                                requests++
+                                if (provider) providerRequest(msg, track.optString("action") == "play") else scriptRequest(msg)
+                            }
+                        }.also {
                             failures.response(it.optInt("statusCode"), it.optString("body"))
                         }
                     } catch (e: CancellationException) { throw e }
@@ -371,6 +382,9 @@ internal suspend fun runWorker(context: Context, text: String, track: JSONObject
                     value = "null"
                 }
                 value
+            }
+            if (provider && track != null && ids == null) {
+                throw ScriptImportError(ResolutionFailures().providerMessage(track.optString("action"), "timeout"))
             }
             if (track != null && ids == null) throw ScriptImportError("音源解析超时，请切换音源。")
             if (ids == null) throw ScriptImportError("脚本初始化超时，未收到 LX 注册事件。")

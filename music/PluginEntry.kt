@@ -153,30 +153,142 @@ private fun PlayButton(s: MusicSession, onAction: () -> Unit = {}) {
 }
 
 @Composable
-private fun MusicBar(s: MusicSession, song: Song) {
-    var expanded by remember { mutableStateOf(false) }
+private fun MusicBar(s: MusicSession, song: Song, queue: () -> Unit) {
+    var panel by remember { mutableStateOf("") }
+    var menu by remember { mutableStateOf(false) }
     LaunchedEffect(s.playing) { while (s.playing) { s.tick(); delay(500) } }
     Surface(tonalElevation = 3.dp) {
-        Column {
-            LinearProgressIndicator(
-                progress = { (s.position.toFloat() / s.duration.coerceAtLeast(1)).coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth().height(2.dp))
-            Row(Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Row(Modifier.weight(1f).clickable(onClickLabel = "展开播放器") { expanded = true }.padding(4.dp),
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val wide = maxWidth >= 840.dp
+            Column {
+                LinearProgressIndicator(
+                    progress = { (s.position.toFloat() / s.duration.coerceAtLeast(1)).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(3.dp))
+                Row(Modifier.fillMaxWidth().height(60.dp).padding(horizontal = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Cover(song, Modifier.size(40.dp))
-                    Column(Modifier.weight(1f).padding(horizontal = 8.dp)) { Labels(song) }
+                    Row(Modifier.weight(1f).clickable(onClickLabel = "展开播放器") { panel = "歌词" },
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Cover(song, Modifier.size(40.dp))
+                        Column(Modifier.weight(1f).padding(horizontal = 8.dp)) { Labels(song) }
+                    }
+                    if (wide) {
+                        Text(time(s.position) + " / " + time(s.duration), style = MaterialTheme.typography.labelSmall)
+                        IconButton(s::cycle) {
+                            Icon(listOf(Icons.Rounded.Repeat, Icons.Rounded.RepeatOne, Icons.Rounded.Shuffle)[s.mode],
+                                listOf("列表循环", "单曲循环", "随机播放")[s.mode])
+                        }
+                    }
+                    IconButton({ s.skip(-1) }) { Icon(Icons.Rounded.SkipPrevious, "上一首") }
+                    PlayButton(s)
+                    IconButton({ s.skip(1) }) { Icon(Icons.Rounded.SkipNext, "下一首") }
+                    if (wide) {
+                        IconButton({ panel = "歌词" }) { Text("词") }
+                        QualityMenu(s)
+                        IconButton({ panel = "MV" }) { Text("MV") }
+                        TextButton({ panel = "倍速与升降调" }) { Text("${s.speed}×") }
+                        IconButton({ panel = "评论" }) { Icon(Icons.Rounded.ChatBubbleOutline, "评论") }
+                        IconButton(queue) { Icon(Icons.Rounded.FormatListBulleted, "播放队列") }
+                    } else Box {
+                        IconButton({ menu = true }) { Icon(Icons.Rounded.MoreVert, "更多播放选项") }
+                        DropdownMenu(menu, { menu = false }) {
+                            listOf("歌词与音质", "MV", "评论", "倍速与升降调", "播放队列", "切换播放模式").forEach { title ->
+                                DropdownMenuItem(text = { Text(title) }, onClick = {
+                                    menu = false
+                                    when (title) {
+                                        "播放队列" -> queue()
+                                        "切换播放模式" -> s.cycle()
+                                        "歌词与音质" -> panel = "歌词"
+                                        else -> panel = title
+                                    }
+                                })
+                            }
+                        }
+                    }
                 }
-                IconButton({ s.skip(-1) }) { Icon(Icons.Rounded.SkipPrevious, "上一首") }
-                PlayButton(s)
-                IconButton({ s.skip(1) }) { Icon(Icons.Rounded.SkipNext, "下一首") }
             }
         }
     }
-    if (expanded) androidx.compose.ui.window.Dialog(onDismissRequest = { expanded = false }) {
-        Column(Modifier.verticalScroll(rememberScrollState())) {
-            Player(s, song) { expanded = false }
+    if (panel == "歌词") androidx.compose.ui.window.Dialog(onDismissRequest = { panel = "" },
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
+        Player(s, song, { panel = ""; queue() }) { panel = "" }
+    } else if (panel.isNotEmpty()) key(song.url) { MusicExtras(s, song, panel) { panel = "" } }
+}
+
+@Composable
+private fun MusicExtras(s: MusicSession, song: Song, panel: String, close: () -> Unit) {
+    var cursor by remember { mutableStateOf("") }
+    var result by remember { mutableStateOf<org.json.JSONObject?>(null) }
+    var problem by remember { mutableStateOf("") }
+    var attempt by remember { mutableIntStateOf(0) }
+    val video = panel == "MV"
+    val tuning = panel == "倍速与升降调"
+    LaunchedEffect(cursor, attempt) {
+        if (!tuning) {
+            result = null
+            problem = ""
+            try {
+                result = s.extra(song, video, cursor)
+                if (video && s.playing && s.current == song.url) s.toggle()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                problem = (e as? ScriptImportError)?.message ?: "加载失败，请检查网络或插件"
+            }
+        }
+    }
+    androidx.compose.ui.window.Dialog(onDismissRequest = close) {
+        Surface(shape = RoundedCornerShape(22.dp), tonalElevation = 4.dp) {
+            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(panel, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    IconButton(close) { Icon(Icons.Rounded.Close, "关闭") }
+                }
+                val data = result
+                when {
+                    tuning -> Column(Modifier.verticalScroll(rememberScrollState())) {
+                        Text("播放速度  ${s.speed}×")
+                        Slider(s.speed, { s.adjust(Math.round(it * 20) / 20f, s.semitones) },
+                            valueRange = 0.5f..2f, steps = 29)
+                        Text("升降调  ${s.semitones} 半音")
+                        Slider(s.semitones.toFloat(), { s.adjust(s.speed, Math.round(it)) },
+                            valueRange = -12f..12f, steps = 23)
+                        TextButton({ s.adjust(1f, 0) }) { Text("恢复原速原调") }
+                    }
+                    problem.isNotEmpty() -> {
+                        Text(problem)
+                        TextButton({ attempt++ }) { Text("重试") }
+                    }
+                    data == null -> CircularProgressIndicator()
+                    video -> {
+                        val view = remember { mutableStateOf<android.widget.VideoView?>(null) }
+                        DisposableEffect(Unit) { onDispose { view.value?.stopPlayback() } }
+                        androidx.compose.ui.viewinterop.AndroidView(factory = { context ->
+                            android.widget.VideoView(context).apply {
+                                view.value = this
+                                setMediaController(android.widget.MediaController(context))
+                                setOnErrorListener { _, _, _ -> problem = "MV 无法播放，请检查视频链接或格式"; true }
+                                setVideoURI(android.net.Uri.parse(data.getString("url")), mapOf("android-allow-cross-domain-redirect" to "0"))
+                                start()
+                            }
+                        }, modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+                    }
+                    else -> key(cursor) {
+                        val rows = data.optJSONArray("rows") ?: org.json.JSONArray()
+                        Column(Modifier.verticalScroll(rememberScrollState())) {
+                            if (rows.length() == 0) Text("暂无评论")
+                            for (i in 0 until rows.length()) {
+                                val row = rows.getJSONObject(i)
+                                Text(row.optString("author"), color = MaterialTheme.colorScheme.primary,
+                                    style = MaterialTheme.typography.labelMedium)
+                                Text(row.optString("text"), Modifier.padding(bottom = 14.dp))
+                            }
+                            val next = data.optString("cursor")
+                            if (next.isNotBlank() && next != cursor) TextButton({ cursor = next }) { Text("下一页") }
+                            if (cursor.isNotEmpty()) TextButton({ cursor = "" }) { Text("返回首条") }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -212,24 +324,87 @@ private fun QualityMenu(s: MusicSession) {
 }
 
 @Composable
-private fun Player(s: MusicSession, song: Song, close: () -> Unit) {
+private fun Player(s: MusicSession, song: Song, queue: () -> Unit, close: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    var drag by remember(s.current) { mutableStateOf<Float?>(null) }
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(Brush.verticalGradient(
-        listOf(colors.primaryContainer, colors.surface))).padding(16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Cover(song, Modifier.size(48.dp))
-            Column(Modifier.weight(1f).padding(horizontal = 8.dp)) { Labels(song) }
-            if (s.ready || s.options.isNotEmpty()) QualityMenu(s)
-            Heart(s, song)
-            IconButton(close) { Icon(Icons.Rounded.KeyboardArrowDown, "收起播放器") }
+    var extra by remember { mutableStateOf("") }
+    Surface(Modifier.fillMaxSize()) {
+        BoxWithConstraints(Modifier.fillMaxSize().background(Brush.linearGradient(
+            listOf(colors.primaryContainer, colors.surface, colors.tertiaryContainer.copy(alpha = .6f))))
+            .statusBarsPadding().navigationBarsPadding()) {
+            val wide = maxWidth > maxHeight && maxWidth >= 540.dp
+            val spacious = maxWidth >= 800.dp
+            val gutter = if (spacious) 36.dp else 12.dp
+            Column(Modifier.fillMaxSize().padding(horizontal = gutter)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(close) { Icon(Icons.Rounded.KeyboardArrowDown, "收起播放器") }
+                    Spacer(Modifier.weight(1f))
+                    IconButton({ extra = "MV" }) { Text("MV") }
+                    TextButton({ extra = "倍速与升降调" }) { Text("${s.speed}×") }
+                    IconButton({ extra = "评论" }) { Icon(Icons.Rounded.ChatBubbleOutline, "评论") }
+                    IconButton(queue) { Icon(Icons.Rounded.FormatListBulleted, "播放队列") }
+                }
+                if (wide) {
+                    Row(Modifier.fillMaxWidth().weight(1f).padding(bottom = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(gutter)) {
+                        Column(Modifier.fillMaxHeight().fillMaxWidth(if (spacious) .4f else .49f),
+                            horizontalAlignment = Alignment.CenterHorizontally) {
+                            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                                Cover(song, Modifier.aspectRatio(1f, matchHeightConstraintsFirst = true).padding(6.dp))
+                            }
+                            TrackInfo(s, song, false)
+                            Transport(s)
+                        }
+                        Column(Modifier.weight(1f).fillMaxHeight()) { key(song.url) { Lyrics(s, song, true) } }
+                    }
+                } else {
+                    TrackInfo(s, song, true)
+                    Column(Modifier.fillMaxWidth().weight(1f)) { key(song.url) { Lyrics(s, song, false) } }
+                    Transport(s)
+                }
+            }
         }
-        key(song.url) { Lyrics(s, song) }
+    }
+    if (extra.isNotEmpty()) key(song.url) { MusicExtras(s, song, extra) { extra = "" } }
+}
+
+@Composable
+private fun TrackInfo(s: MusicSession, song: Song, compact: Boolean) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        if (compact) Cover(song, Modifier.size(54.dp))
+        Column(Modifier.weight(1f).padding(horizontal = 8.dp)) { Labels(song) }
+        val filename = downloadName(song, android.os.Process.is64Bit())
+        var pending by remember { mutableStateOf<Song?>(null) }
+        val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/*")) { uri ->
+            val selected = pending
+            pending = null
+            if (uri != null && selected != null) s.download(selected, uri)
+        }
+        if (filename != null) IconButton(enabled = !s.downloading, onClick = {
+            pending = song
+            try {
+                save.launch(filename)
+            } catch (_: android.content.ActivityNotFoundException) {
+                pending = null
+                s.error = "系统没有可用的文件保存器"
+            }
+        }) { Icon(Icons.Rounded.Download, "下载音乐") }
+        Heart(s, song)
+    }
+    if (s.downloading) {
+        if (s.downloadProgress < 0) LinearProgressIndicator(Modifier.fillMaxWidth())
+        else LinearProgressIndicator(progress = { s.downloadProgress / 100f }, modifier = Modifier.fillMaxWidth())
+    }
+}
+
+@Composable
+private fun Transport(s: MusicSession) {
+    var drag by remember(s.current) { mutableStateOf<Float?>(null) }
+    Column(Modifier.fillMaxWidth()) {
         Slider(drag ?: s.position.toFloat(), { drag = it }, valueRange = 0f..s.duration.coerceAtLeast(1).toFloat(),
             enabled = s.ready && s.duration > 0, onValueChangeFinished = { drag?.let { s.seek(it.toInt()) }; drag = null })
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text(time(drag?.toInt() ?: s.position), style = MaterialTheme.typography.labelMedium)
+            QualityMenu(s)
             Text(time(s.duration), style = MaterialTheme.typography.labelMedium)
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
@@ -404,7 +579,7 @@ private fun MusicPage(s: MusicSession) {
                             }
                         }
                     }
-                    s.song?.let { MusicBar(s, it) }
+                    s.song?.let { MusicBar(s, it) { choose(4) } }
                     if (!rail) MusicNavigation(s, tab, false, choose, open) { back?.onBackPressed() }
                 }
             }
@@ -510,7 +685,7 @@ private fun Sources(s: MusicSession, close: () -> Unit) {
             try { notice = s.subscribe(url, select) }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                notice = if (e is SourceHttpError) "订阅请求失败（HTTP ${e.status}）"
+                notice = if (e is java.io.IOException) "订阅请求失败（${networkReason(e)}）"
                     else "订阅导入失败，请检查 HTTPS 地址和 plugins 列表（${e.javaClass.simpleName}）。"
             } finally { busy = false }
         }
@@ -519,11 +694,12 @@ private fun Sources(s: MusicSession, close: () -> Unit) {
         scope.launch {
             busy = true
             try {
+                val direct = link?.let { scriptDownloadLink(it) }
                 val text = withContext(Dispatchers.IO) {
                     if (file != null) readSourceText(requireNotNull(context.contentResolver.openInputStream(file)))
-                    else downloadSource(requireNotNull(link))
+                    else downloadSource(requireNotNull(direct))
                 }
-                val item = s.inspectMusicScript(text, link)
+                val item = s.inspectMusicScript(checkScriptText(text), direct)
                 when {
                     s.sources.any { it.address == item.address && it.script == null } ->
                         s.error = "此地址已用作歌单或音频，请先移除原来源。"
@@ -580,6 +756,20 @@ private fun Sources(s: MusicSession, close: () -> Unit) {
                     }
                 }
             }
+            if (source?.provider == true) {
+                var pick by remember(id) { mutableStateOf(false) }
+                Box {
+                    TextButton({ pick = true }, enabled = !busy) {
+                        Text("解析 · " + (s.binding(source)?.name ?: "自动匹配") + " ▾", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    DropdownMenu(pick, { pick = false }) {
+                        DropdownMenuItem(text = { Text("自动匹配") }, onClick = { s.bind(source, null); pick = false })
+                        s.sources.filter { !it.provider && it.script != null }.forEach { lx ->
+                            DropdownMenuItem(text = { Text(lx.name) }, onClick = { s.bind(source, lx); pick = false })
+                        }
+                    }
+                }
+            }
             source?.script?.takeUnless { source.provider }?.let { info ->
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     info.platforms.forEach { platform ->
@@ -594,7 +784,14 @@ private fun Sources(s: MusicSession, close: () -> Unit) {
         if (notice.isNotBlank()) Text(notice, style = MaterialTheme.typography.bodySmall)
         option("", "全部音乐")
         option(LOCAL, "本地音乐")
-        s.sources.forEach { option(it.address, it.name, it) }
+        val groups = listOf("音乐插件" to s.sources.filter { it.provider },
+            "解析插件" to s.sources.filter { !it.provider && it.script != null },
+            "歌单与直链" to s.sources.filter { it.script == null })
+        for ((label, entries) in groups) {
+            if (entries.isEmpty()) continue
+            Text("$label  ·  ${entries.size}", style = MaterialTheme.typography.titleSmall, color = colors.primary)
+            entries.forEach { option(it.address, it.name, it) }
+        }
         Button({ adding = true }, Modifier.fillMaxWidth(), enabled = !busy) {
             Icon(Icons.Rounded.Add, null); Text(" 添加音乐源")
         }
@@ -625,7 +822,9 @@ private fun SourceDialog(sources: List<MusicSource>, close: () -> Unit, subscrib
     var url by remember { mutableStateOf("") }
     var title by remember { mutableStateOf("") }
     var manualKind by remember { mutableIntStateOf(0) }
-    val address = remember(url) { runCatching { onlineAddress(java.net.URI(""), url) }.getOrNull() }
+    val address = remember(url) {
+        runCatching { onlineAddress(java.net.URI(""), scriptDownloadLink(url)) }.getOrNull()
+    }
     val detected = isScriptLink(address)
     val kind = if (detected) 2 else if (subscriptionLink(url)) 3 else manualKind
     val validName = sourceNameAvailable(sources, url.trim(), title.trim())
@@ -651,7 +850,11 @@ private fun SourceDialog(sources: List<MusicSource>, close: () -> Unit, subscrib
                 3 -> "MusicFree / 星海插件订阅。仅添加可信订阅，部分插件会明文请求公开目录。一次最多 24 个。"
                 0 -> "填写 M3U 或 JSON 歌单地址。JSON 支持 tracks 数组，每项需有 url。"
                 1 -> "填写可直接播放的音频地址，源名称也将作为歌曲名。"
-                else -> (if (detected) "已识别 JS 链接。" else "") +
+                else -> (when {
+                    detected && address.toString() != url.trim() -> "已识别 OpenList 分享链接，将自动下载 JS 文件。"
+                    detected -> "已识别 JS 链接。"
+                    else -> ""
+                }) +
                     "仅导入可信脚本。脚本保存在本机，播放时会联网，部分初始化请求使用明文 HTTP。"
             }, style = MaterialTheme.typography.bodySmall)
             Text("请勿填写带密码或令牌的地址。", style = MaterialTheme.typography.bodySmall)

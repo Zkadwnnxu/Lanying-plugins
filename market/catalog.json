@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "name": "澜映插件市场",
   "description": "澜映 Android 插件",
-  "updatedAt": "2026-12-29T06:50:56+00:00",
+  "updatedAt": "2026-12-29T11:52:31+00:00",
   "mirrors": [
     {
       "name": "GH Proxy · com",
@@ -467,6 +467,28 @@
           "size": 254105,
           "sha256": "ad8675c7c9e7649d2916d4c345d828511c122feab54eec0a9809539489f10257",
           "url": "./packages/music/1.4.1/armeabi-v7a/music-armeabi-v7a.koreplugin",
+          "minSdk": 26,
+          "guardSha256": "2054c2f74d0b948810b227062e22fc560b1a56224d2e81e205d837ba28ee99bf",
+          "minHostApi": 1,
+          "maxHostApi": 1
+        },
+        {
+          "version": "1.4.8",
+          "abi": "arm64-v8a",
+          "size": 287362,
+          "sha256": "dae059867f43b22f907fdb2cdcd41143aed5fce2bd7371eaba515d0a3ec7c1d8",
+          "url": "./packages/music/1.4.8/arm64-v8a/music-arm64-v8a.koreplugin",
+          "minSdk": 26,
+          "guardSha256": "a1edfb2dac9397afc75c31882b6ae953228cbe2c5d82dc01d6c899c512cd7e24",
+          "minHostApi": 1,
+          "maxHostApi": 1
+        },
+        {
+          "version": "1.4.8",
+          "abi": "armeabi-v7a",
+          "size": 287363,
+          "sha256": "c206cb0d5041cda3e5f668c4ce41d46bb868b8fd958e72d33e4e89fdcf8fe8ee",
+          "url": "./packages/music/1.4.8/armeabi-v7a/music-armeabi-v7a.koreplugin",
           "minSdk": 26,
           "guardSha256": "2054c2f74d0b948810b227062e22fc560b1a56224d2e81e205d837ba28ee99bf",
           "minHostApi": 1,

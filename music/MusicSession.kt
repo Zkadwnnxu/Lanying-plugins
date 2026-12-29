@@ -20,6 +20,29 @@ internal class MusicSession(private val context: Context) {
         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
     private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).setAudioAttributes(attrs)
         .setOnAudioFocusChangeListener { if (it < 0) pause() }.build()
+    var downloading by mutableStateOf(false)
+        private set
+
+    var downloadProgress by mutableIntStateOf(-1)
+        private set
+
+    fun download(song: Song, target: android.net.Uri) {
+        if (downloading || downloadName(song, android.os.Process.is64Bit()) == null) return
+        downloadProgress = -1
+        downloading = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { downloadAudio(context, song.url, target) { downloadProgress = it } }
+                android.widget.Toast.makeText(context, "音乐已保存", android.widget.Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                error = (e as? MusicResponseError)?.reason ?: "下载失败，请检查网络和保存位置"
+            } finally {
+                downloading = false
+            }
+        }
+    }
+
     var error by mutableStateOf<String?>(null)
     var library by mutableStateOf(runCatching { readSongs(prefs.getString("songs", "[]")!!) }
         .getOrElse { error = "曲库读取失败"; emptyList() })
@@ -108,7 +131,7 @@ internal class MusicSession(private val context: Context) {
                 next.setOnSeekCompleteListener(null)
                 next.setOnPreparedListener(null)
                 attachPlaybackListeners(next)
-                if (playing) next.start()
+                if (playing) startAdjusted(next)
                 player = next
                 candidate = null
                 old.release()
@@ -189,24 +212,42 @@ internal class MusicSession(private val context: Context) {
     fun importPreset() {
         if (presetAttempted) return
         presetAttempted = true
-        val link = prefs.getString("pendingSubscription", null)?.takeIf { it.isNotBlank() } ?: return
+        val link = prefs.getString("pendingSubscription", null)
+        val resolver = prefs.getString("pendingResolver", null)
+        if (link.isNullOrBlank() && resolver.isNullOrBlank()) return
         scope.launch {
-            try {
-                val retired = prefs.getString("retiredPreset", null)
-                val previous = sources.firstOrNull { it.script != null && scriptKey(it.address) == retired }
-                if (previous != null) {
-                    sources = sources - previous
-                    if (selected == previous.address) select("")
-                    prefs.edit().putString("sources", JSONArray(sources.map { it.json() }).toString()).apply()
-                    withContext(Dispatchers.IO) { scriptFile(previous.address).delete() }
-                }
-                val report = subscribe(link, selectFirst = selected.isEmpty(), preset = true)
-                if (prefs.contains("pendingSubscription")) error = "$report，未完成的插件下次启动重试。"
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                error = "内置音乐订阅导入失败（${e.javaClass.simpleName}），下次启动重试。"
+            val retired = prefs.getString("retiredPreset", null)
+            val oldSubscription = prefs.getString("retiredSubscription", null)
+            val previous = sources.filter { item ->
+                val profile = item.script ?: return@filter false
+                scriptKey(item.address) == retired || (profile.subscription.isNotEmpty() &&
+                    scriptKey(profile.subscription) == oldSubscription)
             }
+            if (previous.isNotEmpty()) {
+                sources = sources.filterNot { it in previous }
+                if (previous.any { selected == it.address }) select("")
+                prefs.edit().putString("sources", JSONArray(sources.map { it.json() }).toString()).apply()
+                withContext(Dispatchers.IO) { previous.forEach { scriptFile(it.address).delete() } }
+            }
+            prefs.edit().remove("retiredPreset").remove("retiredSubscription").apply()
+            val issues = mutableListOf<String>()
+            if (!resolver.isNullOrBlank()) try {
+                val direct = scriptDownloadLink(resolver)
+                if (sources.none { it.address == direct && it.script != null && !it.provider }) {
+                    val text = withContext(Dispatchers.IO) { checkScriptText(downloadSource(direct)) }
+                    val item = inspectMusicScript(text, direct)
+                    require(!item.provider)
+                    registerScript(item, text, activate = false)
+                }
+                prefs.edit().remove("pendingResolver").apply()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { issues.add("解析插件导入失败（${e.javaClass.simpleName}）") }
+            if (!link.isNullOrBlank()) try {
+                val report = subscribe(link, selectFirst = selected.isEmpty(), preset = true)
+                if (prefs.contains("pendingSubscription")) issues.add(report)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { issues.add("音乐订阅导入失败（${e.javaClass.simpleName}）") }
+            if (issues.isNotEmpty()) error = issues.joinToString("；") + "，下次启动重试。"
         }
     }
 
@@ -321,7 +362,7 @@ internal class MusicSession(private val context: Context) {
                     if (first == null) first = entry.url
                     continue
                 }
-                val text = withContext(Dispatchers.IO) { providerDownload(entry.url) }
+                val text = withContext(Dispatchers.IO) { checkScriptText(providerDownload(entry.url)) }
                 val info = providerCall(context, text, JSONObject().put("action","inspect"))
                 val id = "mf" + providerKey(entry.url)
                 val profile = ScriptInfo(info.optString("version").ifBlank { entry.version }.take(32), listOf(id), id, link)
@@ -331,7 +372,7 @@ internal class MusicSession(private val context: Context) {
                 if (first == null) first = entry.url
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                failed.add("${entry.name}（${(e as? ScriptImportError)?.message ?: e.javaClass.simpleName}）")
+                failed.add("${entry.name}（${(e as? ScriptImportError)?.message ?: if (e is java.io.IOException) networkReason(e) else "插件格式异常"}）")
             }
         }
         if (selectFirst && (!preset || selected.isEmpty())) first?.let(::select)
@@ -360,15 +401,33 @@ internal class MusicSession(private val context: Context) {
         return JSONObject(runWorker(context, scriptText(source), track)).optString("lyric")
     }
 
+    private val choicesByProvider = mutableStateMapOf<String, String>()
+
+    fun binding(provider: MusicSource): MusicSource? {
+        val key = "resolver:" + providerKey(provider.address)
+        val id = choicesByProvider[key] ?: prefs.getString(key, "")
+        return sources.firstOrNull { !it.provider && it.script != null && it.address == id }
+    }
+
+    fun bind(provider: MusicSource, resolver: MusicSource?) {
+        val key = "resolver:" + providerKey(provider.address)
+        val id = resolver?.address.orEmpty()
+        choicesByProvider[key] = id
+        prefs.edit().putString(key, id).apply()
+    }
+
     private suspend fun providerPlayback(script: String, item: Song, preferred: String, onOptions: (List<String>, String) -> Unit, onDetected: (String) -> Unit): String {
-        val job = JSONObject().put("action","play").put("entity",JSONObject(item.identifiers.getValue("entity")))
+        val bound = resolverFor(item)?.let { binding(it) }
+        val candidates = if (bound == null) sources.filterNot { it.provider } else listOf(bound)
+        val job = JSONObject().put("action","play").put("bound", bound != null).put("entity",JSONObject(item.identifiers.getValue("entity")))
             .put("quality", preferred).put("direct", true)
+            .put("lxPlatforms", JSONArray(candidates.flatMap { it.script?.platforms.orEmpty() }.distinct()))
         val result = providerCall(context, script, job)
         val prepared = result.optJSONObject("prepared")
         if (prepared != null) {
             val platform = prepared.getString("source")
-            val lx = sources.firstOrNull { !it.provider && it.script?.active == platform }
-                ?: sources.firstOrNull { !it.provider && platform in it.script?.platforms.orEmpty() }
+            val lx = candidates.firstOrNull { it.script?.active == platform }
+                ?: candidates.firstOrNull { platform in it.script?.platforms.orEmpty() }
             if (lx != null) {
                 if (limited(lx.address)) throw ScriptImportError(error ?: "音源请求过于频繁")
                 val allowed = providerOptions(result.optJSONArray("options"))
@@ -457,7 +516,12 @@ internal class MusicSession(private val context: Context) {
             }
             catch (e: Exception) {
                 stop()
-                error = (e as? ScriptImportError)?.message ?: "解析失败，请检查音源或网络。"
+                error = when (e) {
+                    is ScriptImportError -> e.message
+                    is java.io.IOException, is IllegalArgumentException -> "播放解析失败，${networkReason(e)}。"
+                    is org.json.JSONException -> "播放解析失败，音源返回的数据格式不正确。"
+                    else -> "播放解析失败，请检查音源或网络。"
+                }
             }
         }
     }
@@ -511,12 +575,53 @@ internal class MusicSession(private val context: Context) {
         }
     }
 
+    var speed by mutableStateOf(1f)
+        private set
+    var semitones by mutableIntStateOf(0)
+        private set
+
+    private fun startAdjusted(mp: MediaPlayer) {
+        mp.start()
+        adjust(speed, semitones, mp)
+    }
+
+    fun adjust(rate: Float, steps: Int, target: MediaPlayer? = player) {
+        if (rate !in 0.5f..2f || steps !in -12..12) return
+        try {
+            if (target != null && target.isPlaying) {
+                target.playbackParams = android.media.PlaybackParams().setSpeed(rate)
+                    .setPitch(Math.pow(2.0, steps / 12.0).toFloat())
+            }
+            speed = rate
+            semitones = steps
+        } catch (_: IllegalArgumentException) {
+            error = "设备不支持该倍速或音调"
+        } catch (_: IllegalStateException) {
+            error = "播放器尚未准备好"
+        }
+    }
+
+    suspend fun extra(item: Song, video: Boolean, cursor: String): JSONObject {
+        val source = resolverFor(item)?.takeIf { it.provider }
+            ?: throw ScriptImportError("当前歌曲没有关联音乐插件，请从音乐插件的搜索结果进入")
+        val job = JSONObject().put("action", if (video) "video" else "comments")
+            .put("entity", JSONObject(item.identifiers.getValue("entity"))).put("cursor", cursor)
+        val result = providerCall(context, scriptText(source), job)
+        if (result.optBoolean("unsupported")) throw ScriptImportError(if (video) "该插件不支持 MV" else "该插件不支持评论")
+        if (video) {
+            val raw = result.optString("url")
+            if (raw.isBlank()) throw ScriptImportError("这首歌暂无 MV")
+            result.put("url", withContext(Dispatchers.IO) { checkedPlaybackUrl(lxEndpoint(raw)) })
+        }
+        return result
+    }
+
     fun toggle() {
         val mp = player ?: return
         if (!ready) return
         if (playing) pause()
         else if (audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-            mp.start()
+            startAdjusted(mp)
             playing = true
         } else error = "暂时无法获取音频焦点"
     }
