@@ -65,7 +65,7 @@ internal fun activeLine(lines: List<LyricLine>, ms: Int): Int {
 }
 
 @Composable
-internal fun Lyrics(s: MusicSession, song: Song) {
+internal fun Lyrics(s: MusicSession, song: Song, wide: Boolean) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val file = remember(song.url) { java.io.File(context.filesDir, "lyrics-${providerKey(song.url)}.lrc") }
@@ -108,16 +108,20 @@ internal fun Lyrics(s: MusicSession, song: Song) {
     if (lines.isEmpty()) return
     val list = rememberLazyListState()
     val active = activeLine(lines, s.position)
-    LaunchedEffect(active, lines) {
-        if (active >= 0) list.animateScrollToItem((active - 1).coerceAtLeast(0))
-    }
-    LazyColumn(Modifier.fillMaxWidth().height(142.dp), state = list) {
-        itemsIndexed(lines) { index, line ->
-            val highlighted = active == index
-            Text(line.text, Modifier.fillMaxWidth().clickable(enabled = s.ready && line.ms >= 0) { s.seek(line.ms) }
-                .padding(vertical = 7.dp), textAlign = TextAlign.Center,
-                fontWeight = if (highlighted) FontWeight.Bold else FontWeight.Normal,
-                color = if (highlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val middle = (maxHeight / 2 - 26.dp).coerceAtLeast(0.dp)
+        LaunchedEffect(active, lines, middle) {
+            if (active >= 0) list.animateScrollToItem(active)
+        }
+        LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(vertical = middle)) {
+            itemsIndexed(lines) { index, line ->
+                val highlighted = active == index
+                Text(line.text, Modifier.fillMaxWidth().clickable(enabled = s.ready && line.ms >= 0) { s.seek(line.ms) }
+                    .padding(vertical = 12.dp), textAlign = if (wide) TextAlign.Start else TextAlign.Center,
+                    style = if (wide) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.titleMedium,
+                    fontWeight = if (highlighted) FontWeight.Bold else FontWeight.Normal,
+                    color = if (highlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(.58f))
+            }
         }
     }
 }

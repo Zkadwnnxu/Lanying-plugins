@@ -29,6 +29,7 @@ async function invoke(job) {
     return {status:reply.statusCode,body,headers:reply.headers};
  };
  const C=self.CryptoJS;
+ if(!C?.enc?.Hex || typeof C.MD5!=="function" || !C.AES) throw Error("runtime");
  const words=s=>C.enc.Hex.parse(s);
  const hex=b=>Array.from(b,x=>x.toString(16).padStart(2,"0")).join("");
  const enc=k=>({utf8:C.enc.Utf8,base64:C.enc.Base64,hex:C.enc.Hex,latin1:C.enc.Latin1})[(k||"utf8").toLowerCase().replace("-","")];
@@ -104,6 +105,22 @@ async function invoke(job) {
     }
     throw Error("unsupported");
   }
+  case "video":{
+    if(!h?.media?.video&&!plugin.getMvSource&&!plugin.getMVSource)return {unsupported:true};
+    const v=h?.media?.video?await h.media.video({entity,quality:"720p"},sdk):
+      await (plugin.getMvSource||plugin.getMVSource).call(plugin,entity,"720p");
+    return {url:[v,v?.url,v?.data?.url].find(x=>typeof x==="string")||""};
+  }
+  case "comments":{
+    if(!h?.comments?.list&&!plugin.getMusicComments)return {unsupported:true};
+    const result=h?.comments?.list?await h.comments.list({...params,cursor:job.cursor||null,limit:20},sdk):
+      await plugin.getMusicComments(entity,Number(job.cursor)||1);
+    const rows=array(result).slice(0,20).map(x=>({
+      author:String(x.nickName||x.nickname||x.user?.nickname||"听友").slice(0,60),
+      text:String(x.comment||x.content||x.text||"").slice(0,1500)
+    })).filter(x=>x.text);
+    return {rows,cursor:result?.nextCursor||(!h&&result?.isEnd===false?String((Number(job.cursor)||1)+1):"")};
+  }
   case "lyrics":{
     if(!caps.lyrics)return {lyric:""};
     const l=h?await h.lyrics.get({entity},sdk):await plugin.getLyric(entity);
@@ -115,10 +132,12 @@ async function invoke(job) {
     const wanted=job.quality==="flac24bit"&&options.includes("hires")?"hires":job.quality;
     const quality=options.includes(wanted)?wanted:
       ["hires","flac24bit","flac","320k","128k"].find(q=>options.includes(q))||options[0]||"standard";
-    const direct=h?.media?.resolve && (job.direct || ["master","atmos"].includes(quality));
+    const platforms=job.lxPlatforms||[];
+    const direct=h?.media?.resolve && !job.bound && (["master","atmos"].includes(quality) || (job.direct && !platforms.length));
     if(h?.media?.prepare && !direct){
       const prepared=await h.media.prepare({entity,quality},sdk);
-      if(prepared?.protocol==="lx")return {prepared,options,direct:!!h.media.resolve};
+      if(prepared?.protocol==="lx" && (job.bound || !h.media.resolve || platforms.includes(prepared.source)))
+        return {prepared,options,direct:!!h.media.resolve};
     }
     const media=h?await h.media.resolve({entity,quality},sdk):await plugin.getMediaSource(entity,quality);
     const url=[media,media?.url,media?.data?.url].find(v=>typeof v==="string" && v.trim());
@@ -127,7 +146,11 @@ async function invoke(job) {
   default:throw Error("unsupported");
  }
 }
-invoke(INPUT).then(value=>postMessage({result:value})).catch(e=>postMessage({failed:["unsupported","dependency","network","http"].includes(e?.message)?e.message:"plugin"}));
+invoke(INPUT).then(value=>postMessage({result:value})).catch(e=>{
+ const known=["runtime","unsupported","dependency","network","http"];
+ const kinds=["TypeError","ReferenceError","SyntaxError","RangeError"];
+ postMessage({failed:known.includes(e?.message)?e.message:kinds.includes(e?.name)?e.name:"plugin"});
+});
 """
 
 internal val PROVIDER_BOOT = """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; worker-src blob:; script-src 'unsafe-inline' 'unsafe-eval' blob:">
@@ -141,7 +164,7 @@ function inspect(text,libs,job){
  const url=URL.createObjectURL(new Blob([libs.crypto,"\nconst INPUT=",JSON.stringify(job),";\n",template],{type:"text/javascript"}));
  worker=new Worker(url);
  const end=r=>{worker.terminate();URL.revokeObjectURL(url);result=r};
- worker.onerror=()=>end({failed:"plugin"});
+ worker.onerror=()=>end({failed:"worker"});
  worker.onmessage=e=>{
    const m=e.data||{};
    try{

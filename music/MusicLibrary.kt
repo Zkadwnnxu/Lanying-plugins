@@ -79,6 +79,22 @@ internal fun updateTracks(library: List<Song>, address: String, tracks: List<Son
 internal fun isScriptLink(address: URI?): Boolean =
     address?.path?.endsWith(".js", ignoreCase = true) == true
 
+internal fun scriptDownloadLink(raw: String): String {
+    val input = raw.trim()
+    val uri = onlineAddress(URI(""), input.replace(" ", "%20"))
+    // Change only the route, keeping encoded path segments and the query intact.
+    if (!isScriptLink(uri) || !uri.rawPath.matches(Regex("/@s/[^/]+/.+"))) return input
+    return uri.toASCIIString().replaceFirst("/@s/", "/sd/")
+}
+
+internal fun checkScriptText(text: String): String {
+    val start = text.take(512).trimStart()
+    if (start.startsWith("<!doctype html", true) || start.startsWith("<html", true)) {
+        throw ScriptImportError("链接返回了网页，请检查分享权限或使用 JS 文件直链。")
+    }
+    return text
+}
+
 internal fun onlineAddress(base: URI, raw: String): URI {
     require(raw.isNotBlank()) { "缺少音频地址" }
     return base.resolve(raw.trim()).also {

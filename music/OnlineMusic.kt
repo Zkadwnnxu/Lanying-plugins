@@ -97,21 +97,112 @@ private val client by lazy {
     OkHttpClient.Builder().proxy(Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false)
         .dns { host -> Dns.SYSTEM.lookup(host).also { addresses ->
             if (addresses.isEmpty() || !addresses.all { allowedLookup(host, it) }) throw java.net.UnknownHostException()
-        } }.callTimeout(10, TimeUnit.SECONDS).build()
+        } }.readTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(16, TimeUnit.SECONDS).build()
+}
+
+internal fun downloadName(song: Song, is64: Boolean): String? {
+    if (!is64 || !song.url.startsWith("https://", true)) return null
+    val path = runCatching { URI(lxEndpoint(song.url)).path }.getOrNull() ?: return null
+    val ext = path.substringAfterLast('.', "").lowercase()
+    if (ext !in setOf("mp3", "flac", "m4a", "ogg", "opus", "aac", "wav")) return null
+    val name = song.title.map { if (it < ' ' || it in "/\\:*?\"<>|") '_' else it }
+        .joinToString("").trim(' ', '.').take(60).ifBlank { "音乐" }
+    return "$name.$ext"
+}
+
+internal fun saveAudio(input: java.io.InputStream, length: Long, output: java.io.OutputStream, progress: (Int) -> Unit = {}) {
+    val limit = 512L * 1024 * 1024
+    if (length > limit) throw MusicResponseError("文件超过 512 MB")
+    val buffer = ByteArray(32768)
+    var size = 0L
+    var percent = -1
+    while (true) {
+        val count = input.read(buffer)
+        if (count < 0) break
+        size += count
+        if (size > limit) throw MusicResponseError("文件超过 512 MB")
+        output.write(buffer, 0, count)
+        if (length > 0) {
+            val current = (size * 100 / length).toInt()
+            if (current != percent) { percent = current; progress(current) }
+        }
+    }
+    if (size == 0L || length >= 0 && size != length) throw MusicResponseError("音频为空或下载不完整")
+}
+
+internal fun downloadAudio(context: android.content.Context, url: String, target: android.net.Uri, progress: (Int) -> Unit) {
+    val request = Request.Builder().url(lxEndpoint(url)).build()
+    val call = client.newCall(request)
+    call.timeout().timeout(10, TimeUnit.MINUTES)
+    call.execute().use { response ->
+        if (response.code() != 200) throw MusicResponseError("下载失败，HTTP ${response.code()}")
+        val body = response.body() ?: throw MusicResponseError("下载内容为空")
+        if (body.contentType()?.type() != "audio") throw MusicResponseError("链接未返回音频文件")
+        val output = context.contentResolver.openOutputStream(target, "wt") ?: throw IOException()
+        output.use { saveAudio(body.byteStream(), body.contentLength(), it, progress) }
+    }
 }
 
 internal fun scriptEndpoint(raw: String): String =
     lxEndpoint(if (raw.startsWith("http://", true)) "https://" + raw.drop(7) else raw)
 
+internal class MusicRequestError(val reason: String) : IllegalArgumentException()
+
+internal class MusicResponseError(val reason: String) : IOException()
+
+internal fun networkReason(error: Exception): String = when (error) {
+    is MusicResponseError -> error.reason
+    is MusicRequestError -> error.reason
+    is SourceHttpError -> "HTTP ${error.status}"
+    is javax.net.ssl.SSLPeerUnverifiedException -> "服务器证书与域名不匹配"
+    is javax.net.ssl.SSLHandshakeException -> if (error.cause is java.security.cert.CertificateException)
+        "服务器证书校验失败" else "安全连接握手失败"
+    is javax.net.ssl.SSLProtocolException -> "安全连接协议错误"
+    is javax.net.ssl.SSLException -> "安全连接失败"
+    is java.net.UnknownHostException -> "域名解析失败或地址受限"
+    is java.net.SocketTimeoutException -> "连接超时"
+    is java.io.InterruptedIOException -> "请求超时或中断"
+    is java.net.ConnectException -> "无法连接服务器"
+    is java.net.NoRouteToHostException -> "网络不可达"
+    is java.net.SocketException, is java.io.EOFException -> "连接中断"
+    is java.net.ProtocolException -> "服务器响应格式异常"
+    is IllegalArgumentException -> "请求地址或格式受限"
+    else -> when (error.javaClass.simpleName) {
+        "StreamResetException" -> "服务器重置了请求"
+        "ConnectionShutdownException" -> "服务器关闭了连接"
+        else -> "网络请求失败"
+    }
+}
+
+internal fun transientStatus(status: Int): Boolean =
+    status == 408 || status == 502 || status == 503 || status == 504
+
+// Retry at most once and only for reads. delay also checks cancellation on a source change.
+internal suspend fun <T> musicRead(get: Boolean, retryResponse: (T) -> Boolean, request: () -> T): T {
+    try {
+        val result = request()
+        if (!get || !retryResponse(result)) return result
+    } catch (e: IOException) {
+        val transient = e is java.net.SocketException || e is java.io.EOFException ||
+            e is java.net.SocketTimeoutException || (e is java.io.InterruptedIOException && e.message == "timeout") ||
+            e.javaClass.simpleName == "StreamResetException" || e.javaClass.simpleName == "ConnectionShutdownException"
+        if (!get || !transient || Thread.currentThread().isInterrupted) throw e
+    }
+    kotlinx.coroutines.delay(400)
+    return request()
+}
+
 private data class Reply(val status: Int, val text: String, val headers: JSONObject)
 
 private fun fetch(request: Request, max: Int, binary: Boolean = false): Reply =
     client.newCall(request).execute().use { response ->
-        val body = response.body() ?: throw IOException()
+        val body = response.body() ?: throw MusicResponseError("服务器未返回内容")
         val type = body.contentType()?.type()
-        if (type == "audio" || type == "video" || body.contentLength() > max) throw IOException()
+        if (type == "audio" || type == "video") throw MusicResponseError("接口返回了媒体文件，预期为解析数据")
+        if (body.contentLength() > max) throw MusicResponseError("响应数据过大")
         val source = body.source()
-        if (source.request(max.toLong() + 1)) throw IOException()
+        if (source.request(max.toLong() + 1)) throw MusicResponseError("响应数据过大")
         val headers = JSONObject()
         response.headers().names().filterNot { it.equals("Set-Cookie", true) }.forEach {
             headers.put(it.lowercase(), response.header(it))
@@ -140,13 +231,18 @@ internal object OnlineCatalog {
 }
 
 internal fun checkedPlaybackUrl(raw: String): String {
-    val url = lxEndpoint(raw)
+    val url = scriptEndpoint(raw)
     client.dns().lookup(URI(url).host)
     return url
 }
 
-internal fun lxRequest(message: JSONObject): Request {
-    val raw = message.getString("url")
+internal fun lxRequest(message: JSONObject, probe: Boolean = false): Request {
+    val address = message.getString("url")
+    val raw = if (probe) try {
+        scriptEndpoint(address)
+    } catch (_: IllegalArgumentException) {
+        throw MusicRequestError("音频探测地址格式或端口不受支持")
+    } else address
     require(raw.length in 1..8192)
     val cleartext = raw.startsWith("http://", true)
     val request = Request.Builder().url(if (cleartext) raw else lxEndpoint(raw))
@@ -158,13 +254,17 @@ internal fun lxRequest(message: JSONObject): Request {
         val uri = URI(raw)
         require(uri.host != null && uri.userInfo == null && (uri.port == -1 || uri.port == 80))
         require(opts.optString("method", "GET").equals("GET", true))
-        require(!opts.has("body") && !opts.has("form") && !opts.has("formData"))
+        require((opts.isNull("body") || opts.opt("body") == "") && !opts.has("form") && !opts.has("formData"))
         val keys = request.build().url().queryParameterNames()
         require(keys.none { it.contains(Regex("(?i)token|authorization|password|cookie|api[_-]?key|secret")) })
     }
     for (key in headers.keys()) {
+        // Leave compression negotiation to OkHttp. Neither hint needs to be forwarded.
+        if (key.equals("Accept-Encoding", true) || key.equals("Accept-Language", true)) continue
         if (cleartext) require(key.lowercase() in setOf("user-agent", "accept", "content-type", "origin", "referer"))
-        if (key.lowercase() in setOf("accept", "content-type", "user-agent", "referer", "origin", "authorization") ||
+        // Only forward metadata supplied by the script. Never read identifiers from the device.
+        val metadata = !cleartext && key.lowercase() in setOf("uiversion", "deviceid", "timestamp", "sign", "channel")
+        if (metadata || key.lowercase() in setOf("accept", "content-type", "user-agent", "referer", "origin", "authorization") ||
             key.startsWith("x-", true)) request.header(key, headers.getString(key))
     }
     when (opts.optString("method", "GET").uppercase()) {
@@ -186,8 +286,11 @@ internal fun lxRequest(message: JSONObject): Request {
     return request.build()
 }
 
-internal fun providerDownload(url: String): String {
-    val reply = fetch(Request.Builder().url(lxEndpoint(url)).build(), 1024 * 1024)
+internal suspend fun providerDownload(url: String): String {
+    val request = Request.Builder().url(lxEndpoint(url)).build()
+    val reply = musicRead(true, { transientStatus(it.status) && !it.headers.has("retry-after") }) {
+        fetch(request, 1024 * 1024)
+    }
     if (reply.status != 200) throw SourceHttpError(reply.status)
     return reply.text.removePrefix("\uFEFF")
 }
@@ -197,9 +300,10 @@ internal fun providerProbe(message: JSONObject, playback: Boolean): Request? {
     val options = message.optJSONObject("options") ?: return null
     val headers = options.optJSONObject("headers") ?: return null
     val range = headers.keys().asSequence().firstOrNull { it.equals("range", true) } ?: return null
-    require(headers.optString(range) == "bytes=0-1023")
-    val request = lxRequest(message)
-    require(request.isHttps && request.method() == "GET")
+    if (headers.optString(range) != "bytes=0-1023") throw MusicRequestError("音频探测范围不受支持")
+    if (!options.optString("method", "GET").equals("GET", true)) throw MusicRequestError("音频探测仅支持 GET 请求")
+    val request = lxRequest(message, probe = true)
+    require(request.isHttps)
     return request.newBuilder().header("Range", "bytes=0-1023").header("Accept-Encoding", "identity").build()
 }
 
@@ -214,7 +318,9 @@ internal fun providerRequest(message: JSONObject, playback: Boolean): JSONObject
     val probe = providerProbe(message, playback)
     if (probe != null) return client.newCall(probe).execute().use { response ->
         val data = if (response.isSuccessful) probeBytes(requireNotNull(response.body()).source()) else okio.ByteString.EMPTY
-        JSONObject().put("statusCode", response.code()).put("body", data.hex()).put("headers", JSONObject())
+        val headers = JSONObject()
+        response.header("Retry-After")?.let { headers.put("retry-after", it) }
+        JSONObject().put("statusCode", response.code()).put("body", data.hex()).put("headers", headers)
             .put("probeQuality", flacHeaderQuality(data.toByteArray()))
     }
     val request = lxRequest(message)
