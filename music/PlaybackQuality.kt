@@ -27,7 +27,8 @@ internal fun localQuality(context: Context, uri: Uri): String? {
             val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
             if (!mime.startsWith("audio/")) continue
             val rate = if (format.containsKey(MediaFormat.KEY_BIT_RATE)) format.getInteger(MediaFormat.KEY_BIT_RATE) else null
-            return qualityText(mime, rate, "").takeUnless { it == "未知" }
+            val bits = if (format.containsKey("bits-per-sample")) format.getInteger("bits-per-sample") else null
+            return qualityText(mime, rate, "", bits).takeUnless { it == "未知" }
         }
     } catch (_: java.io.IOException) {
         return null
@@ -71,7 +72,11 @@ internal fun flacHeaderQuality(bytes: ByteArray): String? {
 internal fun qualityText(mime: String?, bitrate: Int?, requested: String, bits: Int? = null): String {
     val audio = mime?.lowercase()
     if (audio in setOf("audio/flac", "audio/x-flac", "audio/alac", "audio/x-alac")) {
-        return if ((bits ?: 0) >= 24) "Hi-Res" else "无损"
+        return when {
+            bits == null || bits <= 0 -> "无损（位深未知）"
+            bits >= 24 -> "Hi-Res"
+            else -> "无损"
+        }
     }
     if (audio == "audio/eac3-joc") return "Atmos"
     if (audio != "audio/raw" && bitrate != null && bitrate >= 1000) {
@@ -82,4 +87,23 @@ internal fun qualityText(mime: String?, bitrate: Int?, requested: String, bits: 
         }
     }
     return qualityLabels[requested]?.let { "请求 $it" } ?: "未知"
+}
+
+internal data class TrackTiers(
+    val played: Set<String> = emptySet(),
+    val candidates: List<String>? = null,
+    val unavailable: Set<String> = emptySet(),
+    val downloadFailures: Set<String> = emptySet()
+) {
+    fun options(catalog: List<String>, download: Boolean): List<String> {
+        val supported = candidates?.let { choices -> choices.filter { catalog.isEmpty() || it in catalog } } ?: catalog
+        return qualityLabels.keys.filter { key ->
+            (key in played || key in supported) && key !in unavailable && (!download || key !in downloadFailures)
+        }
+    }
+
+    fun observed(requested: String, actual: String): TrackTiers {
+        val rejected = if (requested in qualityLabels && requested != actual) unavailable + requested else unavailable
+        return copy(played = (played - rejected) + actual, unavailable = rejected - actual)
+    }
 }

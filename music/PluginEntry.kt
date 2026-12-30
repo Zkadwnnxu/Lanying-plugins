@@ -1,6 +1,8 @@
 package com.github.tvbox.osc.mobile.ext.music
 
 import android.content.Context
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextAlign
@@ -13,12 +15,17 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.*
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.zIndex
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -103,7 +110,7 @@ class PluginEntry : MobileExtension {
     }
 }
 
-private fun time(ms: Int) = "%d:%02d".format(ms / 60000, ms / 1000 % 60)
+private fun time(ms: Int) = "%02d:%02d".format(ms / 60000, ms / 1000 % 60)
 
 @Composable
 internal fun Cover(song: Song?, modifier: Modifier) {
@@ -141,6 +148,41 @@ internal fun Labels(song: Song) {
         color = LocalContentColor.current.copy(.68f))
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun TrackLabels(s: MusicSession, song: Song) {
+    val sizes = remember(song.identifiers) { song.tierSizes() }
+    val played = s.tiers(song).played
+    val currentTier = if (song.url == s.current) actualTier(s.currentQuality)?.takeIf { it in played } else null
+    val shown = currentTier?.let { listOf(it) } ?: qualityLabels.keys.filter { it in played }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(song.title, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis,
+            fontWeight = FontWeight.SemiBold)
+        if (remember(song.identifiers) { song.hasMv }) Text("MV", Modifier.padding(start = 4.dp)
+            .background(MaterialTheme.colorScheme.primary, CircleShape).padding(horizontal = 5.dp),
+            color = MaterialTheme.colorScheme.onPrimary, fontSize = 10.sp, lineHeight = 15.sp)
+    }
+    Text(listOf(song.artist, song.album).filter(String::isNotBlank).joinToString(" · "),
+        style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        color = LocalContentColor.current.copy(.68f))
+    val platformName = song.platform?.let { playbackLabel(it, s.sources) }
+    if (shown.isNotEmpty() || platformName != null) {
+        val tint = MaterialTheme.colorScheme.primary
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            shown.forEach { key ->
+                val size = sizes[key]?.takeIf { shown.size == 1 }
+                Text(listOfNotNull(tierBadge(key), size).joinToString(" · "),
+                    Modifier.background(tint.copy(.09f), RoundedCornerShape(4.dp)).padding(horizontal = 4.dp),
+                    color = tint, fontSize = 10.sp, lineHeight = 14.sp, maxLines = 1)
+            }
+            if (platformName != null) Text(platformName,
+                Modifier.widthIn(max = 104.dp).background(tint, CircleShape).padding(horizontal = 6.dp),
+                color = MaterialTheme.colorScheme.onPrimary, fontSize = 10.sp, lineHeight = 14.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
 @Composable
 private fun PlayButton(s: MusicSession, onAction: () -> Unit = {}) {
     FilledIconButton({
@@ -153,48 +195,104 @@ private fun PlayButton(s: MusicSession, onAction: () -> Unit = {}) {
 }
 
 @Composable
+internal fun DownloadButton(s: MusicSession, song: Song, menuItem: Boolean = false, afterLaunch: () -> Unit = {}) {
+    if (!s.canDownload || (song.platform == null && remember(song) { downloadName(song, true) == null })) return
+    val save = LocalSaveAudio.current
+    val launch = { save(song); afterLaunch() }
+    val icon: @Composable () -> Unit = {
+        if (s.activeDownload?.url == song.url) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+        else Icon(Icons.Rounded.Download, "下载音乐", Modifier.size(21.dp))
+    }
+    if (menuItem) DropdownMenuItem(text = { Text("下载音乐") }, leadingIcon = icon,
+        enabled = !s.downloading, onClick = launch)
+    else IconButton(enabled = !s.downloading, onClick = launch, content = icon)
+}
+
+@Composable
 private fun MusicBar(s: MusicSession, song: Song, queue: () -> Unit) {
     var panel by remember { mutableStateOf("") }
     var menu by remember { mutableStateOf(false) }
-    LaunchedEffect(s.playing) { while (s.playing) { s.tick(); delay(500) } }
-    Surface(tonalElevation = 3.dp) {
+    val mv = remember(song) { song.hasMv }
+    LaunchedEffect(song.url) { if (!mv && panel == "MV") panel = "" }
+    val colors = MaterialTheme.colorScheme
+    LaunchedEffect(s.playing, panel) {
+        while (s.playing) { s.tick(); delay(if (panel == "歌词") 80L else 350L) }
+    }
+    val accent = colors.primary
+    Surface(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
+        shape = RoundedCornerShape(21.dp), color = colors.surfaceContainer,
+        shadowElevation = 7.dp) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val wide = maxWidth >= 840.dp
-            Column {
-                LinearProgressIndicator(
-                    progress = { (s.position.toFloat() / s.duration.coerceAtLeast(1)).coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth().height(3.dp))
-                Row(Modifier.fillMaxWidth().height(60.dp).padding(horizontal = 6.dp),
+            val wide = maxWidth >= 822.dp
+            val tiny = maxWidth < 410.dp
+            val length = s.duration.takeIf { it > 0 } ?: song.duration
+            Box(Modifier.fillMaxWidth().padding(horizontal = 20.dp).zIndex(1f)) { SeekBar(s, compact = true) }
+            if (wide) Row(Modifier.align(Alignment.TopEnd).padding(end = 24.dp, top = 15.dp)) {
+                Text(time(s.position), fontSize = 10.sp, lineHeight = 12.sp, fontWeight = FontWeight.Bold, color = accent)
+                Text("/" + durationText(length), fontSize = 10.sp, lineHeight = 12.sp, color = colors.onSurfaceVariant)
+            }
+            CompositionLocalProvider(LocalContentColor provides colors.onSurface) {
+                Row(Modifier.fillMaxWidth().height(if (wide) 86.dp else 72.dp).padding(start = 14.dp, end = 12.dp, top = 16.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Row(Modifier.weight(1f).clickable(onClickLabel = "展开播放器") { panel = "歌词" },
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Cover(song, Modifier.size(40.dp))
-                        Column(Modifier.weight(1f).padding(horizontal = 8.dp)) { Labels(song) }
-                    }
-                    if (wide) {
-                        Text(time(s.position) + " / " + time(s.duration), style = MaterialTheme.typography.labelSmall)
-                        IconButton(s::cycle) {
-                            Icon(listOf(Icons.Rounded.Repeat, Icons.Rounded.RepeatOne, Icons.Rounded.Shuffle)[s.mode],
-                                listOf("列表循环", "单曲循环", "随机播放")[s.mode])
+                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                        Row(Modifier.weight(1f, fill = false).clickable(onClickLabel = "展开播放器") { panel = "歌词" },
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Cover(song, Modifier.size(if (wide) 52.dp else 38.dp))
+                            Column(Modifier.weight(1f, fill = false).padding(horizontal = 8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(song.title, Modifier.weight(1f, fill = false), maxLines = 1, fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold, overflow = TextOverflow.Ellipsis)
+                                    val sourceLabel = when (val platform = song.platform) {
+                                        null -> if (song.url.startsWith("http")) "在线" else "本地"
+                                        else -> playbackLabel(platform, s.sources)
+                                    }
+                                    if (wide && sourceLabel != null) Text(sourceLabel,
+                                        Modifier.padding(start = 6.dp).widthIn(max = 96.dp).background(accent.copy(.09f), CircleShape)
+                                            .border(0.5.dp, accent.copy(.45f), CircleShape).padding(6.dp, 1.dp),
+                                        color = accent, fontSize = 9.sp, lineHeight = 12.sp, maxLines = 1)
+                                }
+                                Text(song.artist.ifBlank { song.album }, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                        if (mv && wide) IconButton({ panel = "MV" }) {
+                            Icon(Icons.Rounded.SmartDisplay, "MV", Modifier.size(20.dp), tint = accent)
                         }
                     }
-                    IconButton({ s.skip(-1) }) { Icon(Icons.Rounded.SkipPrevious, "上一首") }
-                    PlayButton(s)
-                    IconButton({ s.skip(1) }) { Icon(Icons.Rounded.SkipNext, "下一首") }
+                    if (!wide) QualityMenu(s, compact = true, tint = accent)
+                    if (wide) PlaybackMode(s, Modifier.width(40.dp))
+                    if (!tiny) IconButton({ s.skip(-1) }) { Icon(Icons.Rounded.SkipPrevious, "上一首", Modifier.size(21.dp)) }
+                    Box(Modifier.shadow(6.dp, CircleShape)) { PlayButton(s) }
+                    IconButton({ s.skip(1) }) { Icon(Icons.Rounded.SkipNext, "下一首", Modifier.size(21.dp)) }
                     if (wide) {
-                        IconButton({ panel = "歌词" }) { Text("词") }
-                        QualityMenu(s)
-                        IconButton({ panel = "MV" }) { Text("MV") }
-                        TextButton({ panel = "倍速与升降调" }) { Text("${s.speed}×") }
-                        IconButton({ panel = "评论" }) { Icon(Icons.Rounded.ChatBubbleOutline, "评论") }
-                        IconButton(queue) { Icon(Icons.Rounded.FormatListBulleted, "播放队列") }
+                        IconButton({ panel = "歌词" }, Modifier.width(40.dp)) { Icon(Icons.Rounded.Lyrics, "歌词", Modifier.size(18.dp)) }
+                        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically) {
+                            QualityMenu(s, compact = true, tint = accent)
+                            IconButton({ panel = "升降调" }, Modifier.width(40.dp)) {
+                                Icon(Icons.Rounded.MusicNote, "升降调", Modifier.size(19.dp),
+                                    tint = if (s.semitones != 0) accent else colors.onSurfaceVariant)
+                            }
+                            IconButton({ panel = "播放速度" }, Modifier.width(40.dp)) {
+                                Icon(Icons.Rounded.Speed, "播放速度", Modifier.size(19.dp),
+                                    tint = if (s.speed != 1f) accent else colors.onSurfaceVariant)
+                            }
+                            DownloadButton(s, song)
+                            IconButton({ panel = "评论" }, Modifier.width(40.dp)) {
+                                Icon(Icons.Rounded.ChatBubbleOutline, "评论", Modifier.size(17.dp))
+                            }
+                            IconButton(queue, Modifier.width(40.dp)) { Icon(Icons.AutoMirrored.Rounded.QueueMusic, "播放队列", Modifier.size(20.dp)) }
+                        }
                     } else Box {
                         IconButton({ menu = true }) { Icon(Icons.Rounded.MoreVert, "更多播放选项") }
                         DropdownMenu(menu, { menu = false }) {
-                            listOf("歌词与音质", "MV", "评论", "倍速与升降调", "播放队列", "切换播放模式").forEach { title ->
+                            DownloadButton(s, song, menuItem = true, afterLaunch = { menu = false })
+                            listOfNotNull(if (tiny) "上一首" else null, "歌词与音质", if (mv) "MV" else null,
+                                "评论", "倍速与升降调", "播放队列", "切换播放模式").forEach { title ->
                                 DropdownMenuItem(text = { Text(title) }, onClick = {
                                     menu = false
                                     when (title) {
+                                        "上一首" -> s.skip(-1)
                                         "播放队列" -> queue()
                                         "切换播放模式" -> s.cycle()
                                         "歌词与音质" -> panel = "歌词"
@@ -214,6 +312,110 @@ private fun MusicBar(s: MusicSession, song: Song, queue: () -> Unit) {
     } else if (panel.isNotEmpty()) key(song.url) { MusicExtras(s, song, panel) { panel = "" } }
 }
 
+private fun durationText(ms: Int) = if (ms >= 1000) time(ms) else "--:--"
+
+@Composable
+internal fun PlayerPanel(close: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    androidx.compose.ui.window.Dialog(onDismissRequest = close,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
+        BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.CenterEnd) {
+            val wide = maxWidth >= 680.dp
+            Box(Modifier.fillMaxSize().pointerInput(close) { detectTapGestures { close() } })
+            Surface(Modifier.padding(if (wide) 14.dp else 0.dp).widthIn(max = if (wide) 480.dp else maxWidth)
+                .fillMaxSize(), shape = RoundedCornerShape(if (wide) 24.dp else 0.dp),
+                color = MaterialTheme.colorScheme.surface) {
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), content = content)
+            }
+        }
+    }
+}
+
+@Composable
+private fun QueuePanel(s: MusicSession, close: () -> Unit) {
+    val songs = s.queueSongs
+    val colors = MaterialTheme.colorScheme
+    PlayerPanel(close) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("播放队列", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text("  ${songs.size} 首", Modifier.weight(1f), color = colors.onSurfaceVariant)
+            var confirm by remember { mutableStateOf(false) }
+            IconButton({ confirm = true }, enabled = songs.isNotEmpty()) { Icon(Icons.Rounded.DeleteSweep, "清空播放队列") }
+            if (confirm) AlertDialog(onDismissRequest = { confirm = false },
+                title = { Text("清空播放队列？") }, text = { Text("将停止播放，保留曲库和收藏。") },
+                confirmButton = { TextButton({ s.clearQueue(); confirm = false; close() }) { Text("清空") } },
+                dismissButton = { TextButton({ confirm = false }) { Text("取消") } })
+            IconButton(close) { Icon(Icons.Rounded.Close, "关闭队列") }
+        }
+        s.song?.let { song ->
+            Surface(shape = RoundedCornerShape(16.dp), color = colors.primaryContainer.copy(.55f)) {
+                Column {
+                    Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Cover(song, Modifier.size(54.dp))
+                        Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                            Text(if (s.playing) "正在播放" else "当前歌曲", color = colors.primary,
+                                style = MaterialTheme.typography.labelSmall)
+                            Labels(song)
+                        }
+                        PlayButton(s)
+                    }
+                    LinearProgressIndicator(progress = { s.position.toFloat() / s.duration.coerceAtLeast(1) },
+                        modifier = Modifier.fillMaxWidth().height(3.dp))
+                }
+            }
+        }
+        if (songs.isEmpty()) Text("队列为空", Modifier.padding(vertical = 24.dp), color = colors.onSurfaceVariant)
+        val state = rememberLazyListState(initialFirstVisibleItemIndex = s.queue.indexOf(s.current).coerceAtLeast(0))
+        val narrow = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 455
+        val remote = com.github.tvbox.osc.mobile.BuildConfig.LANYING_TV || !android.os.Process.is64Bit()
+        LazyColumn(Modifier.padding(top = 10.dp), state = state) {
+            itemsIndexed(songs, key = { _, item -> item.url }) { index, item ->
+                val selected = item.url == s.current
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                    .background(if (selected) colors.primary.copy(.08f) else Color.Transparent)
+                    .padding(vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    if (!remote && songs.size > 1) DragHandle(s, item, state)
+                    else Text(if (selected) "♪" else "${index + 1}", Modifier.width(26.dp), textAlign = TextAlign.Center,
+                        color = if (selected) colors.primary else colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
+                    Row(Modifier.weight(1f).clickable { if (selected) s.toggle() else s.start(item, songs) },
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Cover(item, Modifier.size(38.dp))
+                        Column(Modifier.weight(1f).padding(horizontal = 8.dp)) { Labels(item) }
+                        if (!narrow) Text(durationText(if (selected && s.duration > 0) s.duration else item.duration),
+                            style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                    }
+                    if (narrow) DownloadButton(s, item)
+                    if (narrow) Box {
+                        var editing by remember { mutableStateOf(false) }
+                        IconButton({ editing = true }) { Icon(Icons.Rounded.MoreVert, "调整顺序和更多操作") }
+                        DropdownMenu(editing, { editing = false }) {
+                            listOf(-1, 1).forEach { step ->
+                                DropdownMenuItem(text = { Text(if (step < 0) "上移" else "下移") },
+                                    enabled = index + step in songs.indices,
+                                    onClick = { editing = false; s.moveQueued(item.url, step) })
+                            }
+                            DropdownMenuItem(text = { Text(if (item.favorite) "取消收藏" else "收藏") },
+                                onClick = { editing = false; s.favorite(item) })
+                        }
+                    } else {
+                        Heart(s, item)
+                        DownloadButton(s, item)
+                        if (remote) IconButton({ s.moveQueued(item.url, -1) }, Modifier.width(36.dp), enabled = index > 0) {
+                            Icon(Icons.Rounded.KeyboardArrowUp, "上移")
+                        }
+                        if (remote) IconButton({ s.moveQueued(item.url, 1) }, Modifier.width(36.dp), enabled = index < songs.lastIndex) {
+                            Icon(Icons.Rounded.KeyboardArrowDown, "下移")
+                        }
+                    }
+                    IconButton({ s.removeQueued(item.url) }, Modifier.width(40.dp)) {
+                        Icon(Icons.Rounded.Close, "从队列移除", Modifier.size(19.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun MusicExtras(s: MusicSession, song: Song, panel: String, close: () -> Unit) {
     var cursor by remember { mutableStateOf("") }
@@ -221,7 +423,7 @@ private fun MusicExtras(s: MusicSession, song: Song, panel: String, close: () ->
     var problem by remember { mutableStateOf("") }
     var attempt by remember { mutableIntStateOf(0) }
     val video = panel == "MV"
-    val tuning = panel == "倍速与升降调"
+    val tuning = panel in listOf("倍速与升降调", "升降调", "播放速度")
     LaunchedEffect(cursor, attempt) {
         if (!tuning) {
             result = null
@@ -236,87 +438,167 @@ private fun MusicExtras(s: MusicSession, song: Song, panel: String, close: () ->
             }
         }
     }
-    androidx.compose.ui.window.Dialog(onDismissRequest = close) {
-        Surface(shape = RoundedCornerShape(22.dp), tonalElevation = 4.dp) {
-            Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(panel, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                    IconButton(close) { Icon(Icons.Rounded.Close, "关闭") }
+    val content: @Composable ColumnScope.() -> Unit = {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(panel, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            IconButton(close) { Icon(Icons.Rounded.Close, "关闭") }
+        }
+        if (!tuning && !video) {
+            Row(Modifier.fillMaxWidth().padding(bottom = 12.dp)
+                .background(MaterialTheme.colorScheme.surfaceVariant.copy(.42f), RoundedCornerShape(16.dp)).padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Cover(song, Modifier.size(48.dp))
+                Column(Modifier.weight(1f).padding(start = 12.dp)) { Labels(song) }
+            }
+        }
+        val data = result
+        when {
+            tuning -> Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (panel != "升降调") {
+                    Text("播放速度  ${s.speed}×")
+                    Slider(s.speed, { s.adjust(Math.round(it * 20) / 20f, s.semitones) },
+                        modifier = Modifier.sliderNavigation(), valueRange = 0.5f..2f, steps = 29)
                 }
-                val data = result
-                when {
-                    tuning -> Column(Modifier.verticalScroll(rememberScrollState())) {
-                        Text("播放速度  ${s.speed}×")
-                        Slider(s.speed, { s.adjust(Math.round(it * 20) / 20f, s.semitones) },
-                            valueRange = 0.5f..2f, steps = 29)
-                        Text("升降调  ${s.semitones} 半音")
-                        Slider(s.semitones.toFloat(), { s.adjust(s.speed, Math.round(it)) },
-                            valueRange = -12f..12f, steps = 23)
-                        TextButton({ s.adjust(1f, 0) }) { Text("恢复原速原调") }
-                    }
-                    problem.isNotEmpty() -> {
-                        Text(problem)
-                        TextButton({ attempt++ }) { Text("重试") }
-                    }
-                    data == null -> CircularProgressIndicator()
-                    video -> {
-                        val view = remember { mutableStateOf<android.widget.VideoView?>(null) }
-                        DisposableEffect(Unit) { onDispose { view.value?.stopPlayback() } }
-                        androidx.compose.ui.viewinterop.AndroidView(factory = { context ->
-                            android.widget.VideoView(context).apply {
-                                view.value = this
-                                setMediaController(android.widget.MediaController(context))
-                                setOnErrorListener { _, _, _ -> problem = "MV 无法播放，请检查视频链接或格式"; true }
-                                setVideoURI(android.net.Uri.parse(data.getString("url")), mapOf("android-allow-cross-domain-redirect" to "0"))
-                                start()
-                            }
-                        }, modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f))
-                    }
-                    else -> key(cursor) {
-                        val rows = data.optJSONArray("rows") ?: org.json.JSONArray()
-                        Column(Modifier.verticalScroll(rememberScrollState())) {
-                            if (rows.length() == 0) Text("暂无评论")
-                            for (i in 0 until rows.length()) {
-                                val row = rows.getJSONObject(i)
-                                Text(row.optString("author"), color = MaterialTheme.colorScheme.primary,
-                                    style = MaterialTheme.typography.labelMedium)
-                                Text(row.optString("text"), Modifier.padding(bottom = 14.dp))
-                            }
-                            val next = data.optString("cursor")
-                            if (next.isNotBlank() && next != cursor) TextButton({ cursor = next }) { Text("下一页") }
-                            if (cursor.isNotEmpty()) TextButton({ cursor = "" }) { Text("返回首条") }
-                        }
-                    }
+                if (panel != "播放速度") {
+                    Text("升降调  ${s.semitones} 半音")
+                    Slider(s.semitones.toFloat(), { s.adjust(s.speed, Math.round(it)) },
+                        modifier = Modifier.sliderNavigation(), valueRange = -12f..12f, steps = 23)
+                }
+                TextButton({ s.adjust(if (panel == "升降调") s.speed else 1f, if (panel == "播放速度") s.semitones else 0) }) {
+                    Text("恢复默认")
                 }
             }
+            problem.isNotEmpty() -> {
+                Text(problem)
+                TextButton({ attempt++ }) { Text("重试") }
+            }
+            data == null -> CircularProgressIndicator()
+            video -> {
+                val view = remember { mutableStateOf<android.widget.VideoView?>(null) }
+                DisposableEffect(Unit) { onDispose { view.value?.stopPlayback() } }
+                androidx.compose.ui.viewinterop.AndroidView(factory = { context ->
+                    android.widget.VideoView(context).apply {
+                        view.value = this
+                        setMediaController(android.widget.MediaController(context))
+                        setOnErrorListener { _, _, _ -> problem = "MV 无法播放，请检查视频链接或格式"; true }
+                        setVideoURI(android.net.Uri.parse(data.getString("url")), mapOf("android-allow-cross-domain-redirect" to "0"))
+                        start()
+                    }
+                }, modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+            }
+            else -> key(cursor) {
+                val rows = data.optJSONArray("rows") ?: org.json.JSONArray()
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    if (rows.length() == 0) Text("暂无评论")
+                    for (i in 0 until rows.length()) {
+                        val row = rows.getJSONObject(i)
+                        HorizontalDivider(Modifier.padding(bottom = 12.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(.45f))
+                        Text(row.optString("author"), color = MaterialTheme.colorScheme.primary,
+                            style = MaterialTheme.typography.labelMedium)
+                        Text(row.optString("text"), Modifier.padding(bottom = 14.dp))
+                    }
+                    val next = data.optString("cursor")
+                    if (next.isNotBlank() && next != cursor) TextButton({ cursor = next }) { Text("下一页") }
+                    if (cursor.isNotEmpty()) TextButton({ cursor = "" }) { Text("返回首条") }
+                }
+            }
+        }
+    }
+    if (!video && !tuning) PlayerPanel(close, content)
+    else androidx.compose.ui.window.Dialog(onDismissRequest = close) {
+        Surface(shape = RoundedCornerShape(22.dp), tonalElevation = 4.dp) {
+            Column(Modifier.fillMaxWidth().padding(16.dp), content = content)
         }
     }
 }
 
 @Composable
-private fun QualityMenu(s: MusicSession) {
-    val selectable = s.options.isNotEmpty()
+private fun TierIcon(key: String, tint: Color) {
+    val bars = when (key) {
+        "128k" -> 3
+        "192k" -> 4
+        "320k" -> 5
+        "flac" -> 6
+        "flac24bit" -> 7
+        "atmos" -> 8
+        "dolby" -> 9
+        else -> 10
+    }
+    Canvas(Modifier.size(15.dp)) {
+        val step = size.width / bars
+        repeat(bars) { i ->
+            val x = step * (i + .5f)
+            val h = size.height * (.14f + .09f * ((3 * i + 1) % 4))
+            drawLine(tint, Offset(x, center.y - h), Offset(x, center.y + h),
+                strokeWidth = minOf(step * .6f, 1.6.dp.toPx()), cap = StrokeCap.Round)
+        }
+    }
+}
+
+@Composable
+private fun QualityMenu(s: MusicSession, compact: Boolean = false, tint: Color = MaterialTheme.colorScheme.primary) {
+    val song = s.song
+    val history = song?.let { s.tiers(it) } ?: TrackTiers()
+    val choices = history.options(remember(song) { song?.availableTiers().orEmpty() }, download = false)
+        .filter { it in s.options }
+    val selectable = choices.isNotEmpty()
     var menu by remember(s.current) { mutableStateOf(false) }
     Box {
-        TextButton(onClick = { menu = true }, enabled = selectable && !s.switchingQuality && s.ready,
-            modifier = Modifier.widthIn(max = 104.dp),
-            contentPadding = PaddingValues(horizontal = 4.dp),
-            colors = ButtonDefaults.textButtonColors(disabledContentColor = MaterialTheme.colorScheme.primary)) {
-            Text(if (s.switchingQuality) "切换中…" else s.currentQuality + if (selectable) " ▾" else "", maxLines = 1,
-                style = MaterialTheme.typography.labelMedium)
+        val estimate = estimatedTier(s.currentQuality, s.ready)
+        val quality = when {
+            estimate != null -> qualityLabels.getValue(estimate)
+            s.currentQuality.startsWith("请求 ") || s.currentQuality == "未知" ->
+                if (s.song?.url?.endsWith(".wav", true) == true) "WAV" else "未识别"
+            else -> s.currentQuality
+        }
+        val active = actualTier(quality)
+        val sizes = remember(s.song?.identifiers) { s.song?.tierSizes().orEmpty() }
+        Box(Modifier.height(48.dp).widthIn(min = 44.dp).clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = !s.switchingQuality && s.ready, onClickLabel = "切换音质") { menu = true },
+            contentAlignment = Alignment.Center) {
+            if (s.switchingQuality) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+            else Row(Modifier.background(tint.copy(.10f), RoundedCornerShape(6.dp))
+                .padding(horizontal = 5.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (active != null) TierIcon(active, tint)
+                else Icon(Icons.Rounded.GraphicEq, "音质", Modifier.size(15.dp), tint)
+                Spacer(Modifier.width(3.dp))
+                val label = active?.let(::tierBadge) ?: when {
+                    quality == "未识别" -> "—"
+                    quality == "无损（位深未知）" -> "无损"
+                    quality.endsWith(" kbps") -> quality.removeSuffix(" kbps") + "K"
+                    else -> quality
+                }
+                Text(if (estimate != null) "≈$label" else label,
+                    color = tint, fontSize = if (compact) 10.sp else 11.sp, lineHeight = 14.sp,
+                    maxLines = 1, fontWeight = FontWeight.Bold)
+            }
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            Text("选择音质", Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            Text(if (estimate != null) "按解析档位显示  ·  $quality" else "当前音质  ·  $quality", Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                 style = MaterialTheme.typography.labelMedium)
-            s.options.asReversed().forEach { value ->
+            if (!selectable) Text("此曲目没有其他音质", Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.bodySmall)
+            val other = choices.filterNot { it in history.played }
+            var expanded by remember(s.current) { mutableStateOf(false) }
+            if (other.isNotEmpty()) DropdownMenuItem(
+                text = { Text(if (expanded) "收起未验证档位" else "查看未验证档位（${other.size}）") },
+                onClick = { expanded = !expanded })
+            choices.filter { expanded || it in history.played }.forEach { value ->
                 val title = when (value) {
                     "128k" -> "128K · 标准"
                     "320k" -> "320K · 极高"
                     "flac" -> "FLAC · 无损"
                     else -> qualityLabels.getValue(value)
                 }
-                DropdownMenuItem(text = { Text(title) },
-                    trailingIcon = { if (value == s.preferred) Text("✓") },
+                val selected = value == active
+                DropdownMenuItem(text = {
+                    Column {
+                        Text(title, style = MaterialTheme.typography.titleSmall)
+                        sizes[value]?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    }
+                }, leadingIcon = { TierIcon(value, MaterialTheme.colorScheme.primary) },
+                    modifier = Modifier.background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent),
+                    trailingIcon = { Text(tierBadge(value) + if (!selected) "" else if (estimate != null) "  ≈" else "  ✓") },
                     onClick = { s.selectQuality(value); menu = false })
             }
         }
@@ -326,7 +608,7 @@ private fun QualityMenu(s: MusicSession) {
 @Composable
 private fun Player(s: MusicSession, song: Song, queue: () -> Unit, close: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    var extra by remember { mutableStateOf("") }
+    var extra by remember(song.url) { mutableStateOf("") }
     Surface(Modifier.fillMaxSize()) {
         BoxWithConstraints(Modifier.fillMaxSize().background(Brush.linearGradient(
             listOf(colors.primaryContainer, colors.surface, colors.tertiaryContainer.copy(alpha = .6f))))
@@ -337,11 +619,16 @@ private fun Player(s: MusicSession, song: Song, queue: () -> Unit, close: () -> 
             Column(Modifier.fillMaxSize().padding(horizontal = gutter)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(close) { Icon(Icons.Rounded.KeyboardArrowDown, "收起播放器") }
-                    Spacer(Modifier.weight(1f))
-                    IconButton({ extra = "MV" }) { Text("MV") }
-                    TextButton({ extra = "倍速与升降调" }) { Text("${s.speed}×") }
-                    IconButton({ extra = "评论" }) { Icon(Icons.Rounded.ChatBubbleOutline, "评论") }
-                    IconButton(queue) { Icon(Icons.Rounded.FormatListBulleted, "播放队列") }
+                    Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End) {
+                        Row(Modifier.horizontalScroll(rememberScrollState())) {
+                            SleepTimer(s)
+                            if (remember(song) { song.hasMv }) IconButton({ extra = "MV" }) { Icon(Icons.Rounded.SmartDisplay, "MV") }
+                            IconButton({ extra = "升降调" }) { Icon(Icons.Rounded.MusicNote, "升降调") }
+                            IconButton({ extra = "播放速度" }) { Icon(Icons.Rounded.Speed, "播放速度") }
+                            IconButton({ extra = "评论" }) { Icon(Icons.Rounded.ChatBubbleOutline, "评论") }
+                            IconButton(queue) { Icon(Icons.Rounded.FormatListBulleted, "播放队列") }
+                        }
+                    }
                 }
                 if (wide) {
                     Row(Modifier.fillMaxWidth().weight(1f).padding(bottom = 8.dp),
@@ -372,25 +659,10 @@ private fun TrackInfo(s: MusicSession, song: Song, compact: Boolean) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         if (compact) Cover(song, Modifier.size(54.dp))
         Column(Modifier.weight(1f).padding(horizontal = 8.dp)) { Labels(song) }
-        val filename = downloadName(song, android.os.Process.is64Bit())
-        var pending by remember { mutableStateOf<Song?>(null) }
-        val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/*")) { uri ->
-            val selected = pending
-            pending = null
-            if (uri != null && selected != null) s.download(selected, uri)
-        }
-        if (filename != null) IconButton(enabled = !s.downloading, onClick = {
-            pending = song
-            try {
-                save.launch(filename)
-            } catch (_: android.content.ActivityNotFoundException) {
-                pending = null
-                s.error = "系统没有可用的文件保存器"
-            }
-        }) { Icon(Icons.Rounded.Download, "下载音乐") }
+        DownloadButton(s, song)
         Heart(s, song)
     }
-    if (s.downloading) {
+    if (s.activeDownload?.url == song.url) {
         if (s.downloadProgress < 0) LinearProgressIndicator(Modifier.fillMaxWidth())
         else LinearProgressIndicator(progress = { s.downloadProgress / 100f }, modifier = Modifier.fillMaxWidth())
     }
@@ -398,20 +670,16 @@ private fun TrackInfo(s: MusicSession, song: Song, compact: Boolean) {
 
 @Composable
 private fun Transport(s: MusicSession) {
-    var drag by remember(s.current) { mutableStateOf<Float?>(null) }
     Column(Modifier.fillMaxWidth()) {
-        Slider(drag ?: s.position.toFloat(), { drag = it }, valueRange = 0f..s.duration.coerceAtLeast(1).toFloat(),
-            enabled = s.ready && s.duration > 0, onValueChangeFinished = { drag?.let { s.seek(it.toInt()) }; drag = null })
+        SeekBar(s, compact = false)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text(time(drag?.toInt() ?: s.position), style = MaterialTheme.typography.labelMedium)
+            Text(time(s.position), style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary)
             QualityMenu(s)
-            Text(time(s.duration), style = MaterialTheme.typography.labelMedium)
+            Text(durationText(s.duration), style = MaterialTheme.typography.labelMedium)
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-            IconButton(s::cycle) {
-                Icon(listOf(Icons.Rounded.Repeat, Icons.Rounded.RepeatOne, Icons.Rounded.Shuffle)[s.mode],
-                    listOf("列表循环", "单曲循环", "随机播放")[s.mode])
-            }
+            PlaybackMode(s)
             IconButton({ s.skip(-1) }, enabled = s.queue.isNotEmpty()) { Icon(Icons.Rounded.SkipPrevious, "上一首") }
             PlayButton(s)
             IconButton({ s.skip(1) }, enabled = s.queue.isNotEmpty()) { Icon(Icons.Rounded.SkipNext, "下一首") }
@@ -431,36 +699,176 @@ internal fun Heart(s: MusicSession, item: Song) {
 
 @Composable
 private fun MusicPage(s: MusicSession) {
+    if (!s.canDownload) {
+        MusicContent(s)
+        return
+    }
+    var selection by remember { mutableStateOf<Song?>(null) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/*")) { uri ->
+        val save = s.pendingSave
+        s.pendingSave = null
+        if (uri != null && save != null) s.download(save, uri)
+        else if (uri != null) s.error = "下载任务已失效，请重新选择歌曲"
+    }
+    CompositionLocalProvider(LocalSaveAudio provides { item -> selection = item }) { MusicContent(s) }
+    selection?.let { song ->
+        DownloadQualityDialog(s, song, { selection = null }) { save ->
+            s.pendingSave = save
+            try {
+                picker.launch(save.name)
+                selection = null
+            } catch (_: android.content.ActivityNotFoundException) {
+                s.pendingSave = null
+                throw MusicResponseError("系统没有可用的文件保存器")
+            }
+        }
+    }
+}
+
+private val LocalSaveAudio = staticCompositionLocalOf<(Song) -> Unit> { error("下载不可用") }
+
+@Composable
+private fun DownloadQualityDialog(s: MusicSession, song: Song, close: () -> Unit, save: (AudioSave) -> Unit) {
+    val scope = rememberCoroutineScope()
+    val sizes = remember(song) { song.tierSizes() }
+    val history = s.tiers(song)
+    val catalog = remember(song) { song.availableTiers() }
+    val supported = remember(song, history) {
+        val candidates = history.options(catalog, download = true)
+        if (catalog.isEmpty() && history.candidates == null && candidates.isEmpty()) listOf("").filter { song.allowsDownload(it) }
+        else candidates.filter { song.allowsDownload(it) }
+    }
+    val verified = supported.filter { it in history.played || it.isEmpty() }
+    val other = supported.filterNot { it in verified }
+    var expanded by remember(song) { mutableStateOf(false) }
+    val choices = if (expanded) verified + other else verified
+    var resolving by remember { mutableStateOf<String?>(null) }
+    var failure by remember { mutableStateOf<String?>(null) }
+    AlertDialog(onDismissRequest = close, title = { Text("选择下载音质") },
+        text = {
+            Column {
+                Text(song.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold)
+                Text("仅保存你拥有或获准下载的音频", style = MaterialTheme.typography.bodySmall)
+                LazyColumn(Modifier.weight(1f, fill = false).padding(top = 8.dp)) {
+                    if (supported.isEmpty()) item { Text("当前来源没有可下载的档位") }
+                    if (!expanded && verified.isEmpty() && other.isNotEmpty()) item {
+                        Text("暂无已验证的播放音质", style = MaterialTheme.typography.bodySmall)
+                    }
+                    items(choices, key = { it }) { tier ->
+                        if (tier == other.firstOrNull()) Text("未验证 · 以实际解析结果为准", style = MaterialTheme.typography.labelSmall)
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text(when (tier) {
+                                        "flac" -> "无损 · FLAC"
+                                        "320k" -> "极高 · 320K"
+                                        "128k" -> "标准 · 128K"
+                                        else -> qualityLabels[tier] ?: "原始音质"
+                                    })
+                                    sizes[tier]?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                                }
+                            },
+                            leadingIcon = { TierIcon(tier, MaterialTheme.colorScheme.primary) },
+                            trailingIcon = {
+                                if (resolving == tier) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                else Text(if (tier in history.played) "已播 · ${tierBadge(tier)}" else tierBadge(tier))
+                            },
+                            enabled = resolving == null,
+                            onClick = {
+                                resolving = tier
+                                failure = null
+                                scope.launch {
+                                    try {
+                                        val result = withTimeout(45000L) { s.prepareSave(song, tier) }
+                                        ensureActive()
+                                        save(result)
+                                    } catch (_: TimeoutCancellationException) {
+                                        failure = "解析超时，请重试"
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        failure = when (e) {
+                                            is MusicResponseError -> e.reason
+                                            is ScriptImportError -> e.message
+                                            else -> "下载解析失败，" + networkReason(e)
+                                        }
+                                    } finally {
+                                        resolving = null
+                                    }
+                                }
+                            })
+                    }
+                    if (other.isNotEmpty()) item {
+                        TextButton({ expanded = !expanded }, enabled = resolving == null) {
+                            Text(if (expanded) "收起未验证档位" else "尝试未验证档位（${other.size}）")
+                        }
+                    }
+                }
+                if (resolving != null) Text("正在解析下载地址…")
+                failure?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        }, confirmButton = { TextButton(close) { Text("取消") } })
+}
+
+@Composable
+private fun MusicContent(s: MusicSession) {
     val back = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
     val colors = MaterialTheme.colorScheme
     var panel by remember { mutableStateOf(false) }
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val platform = s.catalogPlatform
     val directory = remember(platform, s.selected, s.catalogRevision) { s.catalog() }
-    var query by remember(directory.supported) { mutableStateOf("") }
     var tab by remember { mutableIntStateOf(0) }
     var online by remember(s.selected, s.source?.script?.active) {
         mutableStateOf(directory.supported)
     }
     val browsing = tab == 1 && online
-    var lookup by remember(tab, online) { mutableStateOf("") }
+    var searchOpen by remember(tab, online, s.selected, platform) { mutableStateOf(false) }
+    var query by remember(tab, online, s.selected, platform) { mutableStateOf("") }
+    val searchFocus = remember { FocusRequester() }
+    var lookup by remember(tab, online, s.selected, platform) { mutableStateOf("") }
     var revision by remember { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(false) }
-    var unavailable by remember { mutableStateOf(false) }
+    var catalogError by remember(directory) { mutableStateOf<String?>(null) }
     var catalog by remember(directory, s.selected) { mutableStateOf(emptyList<Song>()) }
+    var loaded by remember(directory, s.selected) { mutableStateOf<Pair<String, Int>?>(null) }
     LaunchedEffect(directory, s.selected, browsing, lookup, revision) {
+        if (loaded == (lookup to revision)) return@LaunchedEffect
         if (!browsing) return@LaunchedEffect
         loading = true
-        unavailable = false
+        catalogError = null
+        loaded = null
         catalog = emptyList()
         try {
             catalog = withContext(Dispatchers.IO) {
                 if (lookup.isEmpty()) directory.recommended() else directory.search(lookup)
             }
+            loaded = lookup to revision
         } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { unavailable = true }
+        catch (e: Exception) { catalogError = (e as? ScriptImportError)?.message ?: "在线曲库加载失败" }
         finally { loading = false }
     }
+    val onlineScroll = remember(s.selected, platform) { LazyListState(0, 0) }
+    val libraryScroll = remember(s.selected) { LazyListState(0, 0) }
+    val favoritesScroll = rememberLazyListState()
+    val historyScroll = rememberLazyListState()
+    val searchScroll = remember(tab, query, lookup) { LazyListState(0, 0) }
+    val scroll = when {
+        searchOpen -> searchScroll
+        browsing -> onlineScroll
+        tab == 2 -> favoritesScroll
+        tab == 3 -> historyScroll
+        else -> libraryScroll
+    }
+    var downloadsOpen by remember { mutableStateOf(false) }
+    if (s.canDownload && downloadsOpen) Downloads(s) { downloadsOpen = false }
+    val closeSearch = {
+        focusManager.clearFocus()
+        query = ""
+        lookup = ""
+        searchOpen = false
+    }
+    androidx.activity.compose.BackHandler(searchOpen) { closeSearch() }
     var removal by remember { mutableStateOf<Song?>(null) }
     DisposableEffect(s) { s.onPage = true; onDispose { s.onPage = false } }
     val rows = remember(s.visible, s.library, s.queue, query, tab, browsing, catalog) {
@@ -469,13 +877,19 @@ private fun MusicPage(s: MusicSession) {
             0 -> emptyList()
             2 -> s.library.filter { it.favorite }
             3 -> s.library.filter { it.played > 0 }.sortedByDescending { it.played }
-            4 -> s.queueSongs
             else -> s.visible
         }
         songs.filter { "${it.title} ${it.artist} ${it.album}".contains(query.trim(), true) }
     }
-    val titles = listOf("推荐", "曲库", "收藏", "历史", "播放队列")
-    val choose: (Int) -> Unit = { tab = it; query = "" }
+    val titles = listOf("推荐", "曲库", "收藏", "历史")
+    var queueOpen by remember { mutableStateOf(false) }
+    val choose: (Int) -> Unit = {
+        if (it == 4) queueOpen = true else {
+            closeSearch()
+            tab = it
+        }
+    }
+    if (queueOpen) QueuePanel(s) { queueOpen = false }
     val open = { panel = true }
     Surface(Modifier.fillMaxSize(), color = colors.background) {
         BoxWithConstraints(Modifier.statusBarsPadding().navigationBarsPadding().imePadding()) {
@@ -491,44 +905,54 @@ private fun MusicPage(s: MusicSession) {
                     if (tab == 0) {
                         MusicDiscovery(s, area, choose, open) { choose(1); online = false }
                     } else {
-                        Row(area.padding(14.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        Column(area.padding(horizontal = 14.dp, vertical = 8.dp)) {
                             key(tab, s.selected, platform) {
-                                LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    item {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Text(titles[tab], Modifier.weight(1f), fontWeight = FontWeight.Bold,
-                                                style = MaterialTheme.typography.headlineSmall)
-                                            TextButton({ choose(4) }) { Icon(Icons.Rounded.FormatListBulleted, null); Text(" 队列") }
+                                if (!searchOpen) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(titles[tab], Modifier.weight(1f), fontWeight = FontWeight.Bold,
+                                            style = MaterialTheme.typography.headlineSmall)
+                                        if (tab == 1 && s.canDownload) IconButton({ downloadsOpen = true }) {
+                                            Icon(Icons.Rounded.Downloading, "下载管理")
                                         }
+                                        IconButton({ searchOpen = true }) { Icon(Icons.Rounded.Search, "搜索" + titles[tab]) }
                                     }
-                                    if (tab == 1) item {
-                                        Row(Modifier.horizontalScroll(rememberScrollState()),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            if (directory.supported) FilterChip(online, { online = true; query = "" }, { Text("在线曲库") }, shape = CircleShape)
-                                            FilterChip(!online, { online = false; query = "" }, { Text("我的音乐") }, shape = CircleShape)
-                                            TextButton(open) { Text("添加音乐") }
-                                        }
-                                    }
-                                    item {
-                                        TextField(query, {
-                                            query = it.take(100)
-                                            if (browsing && it.isEmpty()) lookup = ""
-                                        }, Modifier.fillMaxWidth(), singleLine = true,
-                                            placeholder = { Text(if (browsing) "在线搜索歌曲或歌手" else "搜索歌曲、歌手或专辑") },
-                                            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                                                imeAction = androidx.compose.ui.text.input.ImeAction.Search),
-                                            keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = {
-                                                if (browsing) { lookup = query.trim(); revision++ }
+                                } else {
+                                    TextField(query, {
+                                        query = it.take(100)
+                                        if (browsing && it.isEmpty()) lookup = ""
+                                    }, Modifier.fillMaxWidth().focusRequester(searchFocus), singleLine = true,
+                                        placeholder = { Text(if (browsing) "在线搜索歌曲或歌手" else "搜索歌曲、歌手或专辑") },
+                                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                                            imeAction = androidx.compose.ui.text.input.ImeAction.Search),
+                                        keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = {
+                                            if (browsing) { lookup = query.trim(); revision++ }
+                                            focusManager.clearFocus()
+                                        }),
+                                        trailingIcon = {
+                                            if (browsing) IconButton({
+                                                lookup = query.trim()
+                                                revision++
                                                 focusManager.clearFocus()
-                                            }),
-                                            trailingIcon = { if (browsing) TextButton({ lookup = query.trim(); revision++ }) { Text("搜索") } },
-                                            leadingIcon = { Icon(Icons.Rounded.Search, null) }, shape = CircleShape,
-                                            colors = TextFieldDefaults.colors(unfocusedContainerColor = colors.surface,
-                                                focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent))
+                                            }) { Icon(Icons.Rounded.Search, "搜索") }
+                                        },
+                                        leadingIcon = {
+                                            IconButton(closeSearch) { Icon(Icons.Rounded.ArrowBack, "关闭搜索") }
+                                        }, shape = CircleShape,
+                                        colors = TextFieldDefaults.colors(unfocusedContainerColor = colors.surface,
+                                            focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent))
+                                    LaunchedEffect(Unit) { searchFocus.requestFocus() }
+                                }
+                                if (tab == 1) {
+                                    Row(Modifier.horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (directory.supported) FilterChip(online, { online = true; query = ""; lookup = "" }, { Text("在线曲库") }, shape = CircleShape)
+                                        FilterChip(!online, { online = false; query = "" }, { Text("我的音乐") }, shape = CircleShape)
                                     }
-                                    if (browsing && loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-                                    else if (browsing && unavailable) item {
-                                        TextButton({ revision++ }) { Text("在线曲库加载失败，点击重试") }
+                                }
+                                if (browsing && loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                                else LazyColumn(Modifier.weight(1f), state = scroll, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (browsing && catalogError != null) item {
+                                        TextButton({ revision++ }) { Text("$catalogError · 点击重试") }
                                     } else item {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             val title = when {
@@ -542,36 +966,39 @@ private fun MusicPage(s: MusicSession) {
                                             }
                                         }
                                     }
-                                    if (rows.isEmpty() && !(browsing && (loading || unavailable))) item {
+                                    if (rows.isEmpty() && !(browsing && (loading || catalogError != null))) item {
                                         Column(Modifier.fillMaxWidth().padding(vertical = 28.dp),
                                             horizontalAlignment = Alignment.CenterHorizontally) {
                                             Icon(when (tab) {
                                                 2 -> Icons.Rounded.FavoriteBorder
                                                 3 -> Icons.Rounded.History
-                                                4 -> Icons.Rounded.FormatListBulleted
                                                 else -> Icons.Rounded.Album
                                             }, null, Modifier.size(46.dp), tint = colors.primary)
                                             Text(when {
                                                 browsing || query.isNotBlank() -> "没有匹配的歌曲"
                                                 tab == 2 -> "点击歌曲旁的爱心加入收藏"
                                                 tab == 3 -> "还没有播放记录"
-                                                tab == 4 -> "播放歌曲后会在这里显示队列"
                                                 else -> "曲库里还没有歌曲"
                                             }, Modifier.padding(14.dp), color = colors.onSurfaceVariant)
-                                            if (browsing || query.isNotBlank()) TextButton({ query = ""; lookup = ""; revision++ }) { Text("清空搜索") }
+                                            if (lookup.isNotBlank() || query.isNotBlank()) TextButton({ query = ""; lookup = ""; revision++ }) { Text("清空搜索") }
+                                            else if (browsing) TextButton({ revision++ }) { Text("刷新曲库") }
                                             else if (tab == 1) Button(open) { Text("添加音乐") }
                                             else Button({ choose(1) }) { Text("浏览曲库") }
                                         }
                                     }
                                     items(rows, key = { it.url }) { item ->
-                                        Surface(onClick = { s.start(item, rows) }, shape = RoundedCornerShape(18.dp),
+                                        Surface(shape = RoundedCornerShape(18.dp),
                                             color = if (item.url == s.current) colors.primaryContainer else colors.surface) {
                                             Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                                Cover(item, Modifier.size(48.dp))
-                                                Column(Modifier.weight(1f).padding(horizontal = 10.dp)) { Labels(item) }
-                                                if (wide && item.duration > 0) Text(time(item.duration), style = MaterialTheme.typography.labelMedium)
+                                                Row(Modifier.weight(1f).clickable { s.start(item, rows) },
+                                                    verticalAlignment = Alignment.CenterVertically) {
+                                                    Cover(item, Modifier.size(48.dp))
+                                                    Column(Modifier.weight(1f).padding(horizontal = 10.dp)) { TrackLabels(s, item) }
+                                                    if (wide) Text(durationText(item.duration), style = MaterialTheme.typography.labelMedium)
+                                                }
                                                 Heart(s, item)
-                                                if (!browsing) IconButton({ removal = item }) { Icon(Icons.Rounded.MoreVert, "移出曲库") }
+                                                DownloadButton(s, item)
+                                                TrackMenu(s, item, if (browsing) null else ({ removal = item }))
                                             }
                                         }
                                     }
@@ -579,7 +1006,7 @@ private fun MusicPage(s: MusicSession) {
                             }
                         }
                     }
-                    s.song?.let { MusicBar(s, it) { choose(4) } }
+                    s.song?.let { song -> MusicBar(s, song) { choose(4) } }
                     if (!rail) MusicNavigation(s, tab, false, choose, open) { back?.onBackPressed() }
                 }
             }

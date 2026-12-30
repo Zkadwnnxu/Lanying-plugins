@@ -180,8 +180,10 @@ internal fun readSongs(text: String): List<Song> {
     val rows = JSONArray(text)
     return List(rows.length()) { index ->
         val s = rows.getJSONObject(index)
+        val stored = s.optInt("duration")
+        val legacySeconds = stored in 1..999 && s.optJSONObject("identifiers")?.has("entity") == true
         Song(s.getString("url"), s.getString("title"), s.getString("artist"), s.optString("album"),
-            s.optString("cover"), s.optInt("duration"), s.optBoolean("favorite"), s.optLong("played"),
+            s.optString("cover"), if (legacySeconds) stored * 1000 else stored, s.optBoolean("favorite"), s.optLong("played"),
             s.optJSONArray("sources")?.let { ids -> List(ids.length()) { ids.getString(it) }.toSet() } ?: setOf(""),
             albumId = s.optString("albumId"),
             identifiers = s.optJSONObject("identifiers")?.let { ids ->
