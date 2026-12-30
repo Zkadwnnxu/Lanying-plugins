@@ -102,7 +102,70 @@ internal class ResolutionFailures {
     }
 }
 
-internal class SourceLimited(val seconds: Long) : Exception()
+internal class SourceLimited(val seconds: Long, val source: String? = null) : Exception()
+
+// One worker invocation. Keep retries separate from the steps requested by the script.
+internal class ScriptRequests(media: Boolean) {
+    private val maxSteps = if (media) 24 else 12
+    private val maxAttempts = if (media) maxSteps + 3 else maxSteps
+    private var steps = 0
+    private var retries = 0
+    private var previousFailure: Pair<String, String>? = null
+    private var consecutive = 0
+    private var rejected = 0
+    private var rejectedTotal = 0
+    private var reason = ""
+    val failures = ResolutionFailures()
+
+    suspend fun execute(msg: JSONObject, send: () -> JSONObject): JSONObject? {
+        if (steps >= maxSteps || steps + retries >= maxAttempts) {
+            val detail = if (reason.isBlank()) "" else "最近一次失败为$reason。"
+            throw ScriptImportError("本次操作已达 $maxSteps 个请求步骤，其中 $rejectedTotal 次未通过本地校验，已停止。$detail")
+        }
+        steps++
+        val options = msg.optJSONObject("options")
+        val get = (options?.optString("method", "GET") ?: "GET").equals("GET", true)
+        val key = msg.getString("url") to (options?.toString() ?: "{}")
+        if (get && key == previousFailure && consecutive >= 3)
+            throw ScriptImportError("插件重复请求同一地址，连续失败 3 次（$reason），已停止。")
+        var attempted = false
+        val reply = try {
+            musicRead(get && retries < 3 && steps + retries < maxAttempts, ::retryableReply) {
+                if (attempted) retries++
+                attempted = true
+                send()
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: SourceLimited) { throw e }
+        catch (e: Exception) {
+            failures.connection(e)
+            reason = networkReason(e)
+            // A script may rotate endpoints or timestamps after each local rejection.
+            if (e is MusicRequestError) {
+                rejectedTotal++
+                rejected++
+                if (rejected >= 3) throw ScriptImportError("连续 3 次未通过本地请求校验，已停止本次操作。最后原因为$reason。")
+            } else rejected = 0
+            null
+        }
+        if (reply != null) {
+            rejected = 0
+            val wait = retryDelaySeconds(reply)
+            if (wait > 0) throw SourceLimited(wait)
+            val status = reply.optInt("statusCode")
+            failures.response(status, reply.optString("body"))
+            if (status in 200..299) {
+                previousFailure = null
+                consecutive = 0
+                return reply
+            }
+            reason = "HTTP $status"
+        }
+        consecutive = if (key == previousFailure) consecutive + 1 else 1
+        previousFailure = key
+        return reply
+    }
+}
 
 internal fun retryableReply(reply: JSONObject): Boolean =
     transientStatus(reply.optInt("statusCode")) && reply.optJSONObject("headers")?.has("retry-after") != true &&
@@ -130,8 +193,25 @@ internal fun retryDelaySeconds(reply: JSONObject): Long {
 
 internal class ResolutionWindow {
     private val deadlines = mutableMapOf<String, Long>()
-    fun limit(source: String, seconds: Long, now: Long) { deadlines[source] = now + seconds * 1000 }
-    fun remaining(source: String, now: Long): Long {
+    @Synchronized fun limit(source: String, seconds: Long, now: Long) {
+        deadlines[source] = maxOf(deadlines[source] ?: 0L, now + seconds * 1000)
+    }
+
+    suspend fun <T> catalog(source: String, now: () -> Long, load: suspend () -> T): T {
+        fun cooldown(seconds: Long): Nothing =
+            throw ScriptImportError("目录请求过于频繁，请在 $seconds 秒后重试或切换音源。")
+        val wait = remaining(source, now())
+        if (wait > 0) cooldown(wait)
+        return try {
+            load()
+        } catch (e: SourceLimited) {
+            val time = now()
+            limit(source, e.seconds, time)
+            cooldown(remaining(source, time))
+        }
+    }
+
+    @Synchronized fun remaining(source: String, now: Long): Long {
         val delta = (deadlines[source] ?: return 0L) - now
         if (delta <= 0) deadlines.remove(source)
         return (delta.coerceAtLeast(0) + 999) / 1000
@@ -323,8 +403,9 @@ internal suspend fun runWorker(context: Context, text: String, track: JSONObject
                 }
                 view.evaluateJavascript("inspect(" + JSONObject.quote(text) + "," + meta + "," + track + ")", null)
                 var value = "null"
-                var requests = 0
-                val failures = ResolutionFailures()
+                val media = track != null && (if (provider) track.optString("action") == "play" else track.optString("action") != "lyric")
+                val requests = ScriptRequests(media)
+                val failures = requests.failures
                 val probeQuality = mutableMapOf<String, String>()
                 while (value == "null") {
                     delay(80)
@@ -356,27 +437,12 @@ internal suspend fun runWorker(context: Context, text: String, track: JSONObject
                         value = withContext(Dispatchers.IO) { checkedPlaybackUrl(scriptEndpoint(url)) }
                         break
                     }
-                    if (requests >= 12) throw ScriptImportError("音源请求次数超限。")
-                    val reply = try {
-                        val get = (msg.optJSONObject("options")?.optString("method", "GET") ?: "GET").equals("GET", true)
-                        withContext(Dispatchers.IO) {
-                            musicRead(get && requests < 11, ::retryableReply) {
-                                requests++
-                                if (provider) providerRequest(msg, track.optString("action") == "play") else scriptRequest(msg)
-                            }
-                        }.also {
-                            failures.response(it.optInt("statusCode"), it.optString("body"))
+                    val reply = withContext(Dispatchers.IO) {
+                        requests.execute(msg) {
+                            if (provider) providerRequest(msg, media) else scriptRequest(msg)
                         }
-                    } catch (e: CancellationException) { throw e }
-                    catch (e: Exception) {
-                        failures.connection(e)
-                        null
                     }
-                    if (reply != null) {
-                        (reply.remove("probeQuality") as? String)?.let { probeQuality[msg.getString("url")] = it }
-                        val wait = retryDelaySeconds(reply)
-                        if (wait > 0) throw SourceLimited(wait)
-                    }
+                    (reply?.remove("probeQuality") as? String)?.let { probeQuality[msg.getString("url")] = it }
                     val response = JSONObject().put("id", msg.getInt("id")).put("reply", reply ?: JSONObject.NULL)
                     view.evaluateJavascript("worker.postMessage(" + response + ")", null)
                     value = "null"

@@ -124,7 +124,10 @@ async function invoke(job) {
   case "lyrics":{
     if(!caps.lyrics)return {lyric:""};
     const l=h?await h.lyrics.get({entity},sdk):await plugin.getLyric(entity);
-    return {lyric:typeof l==="string"?l:l?.rawLrc||l?.lrc||l?.lyric||l?.lyrics||""};
+    const candidates=[l,l?.rawLrc,l?.lrc,l?.lyric,l?.lyrics,l?.data];
+    const lyric=candidates.flatMap(x=>[x,x?.rawLrc,x?.lyric,x?.lrc,x?.lrc?.lyric])
+      .find(x=>typeof x==="string"&&x.trim());
+    return {lyric:lyric||""};
   }
   case "play":{
     const qualities=Object.keys(entity.qualities||{});

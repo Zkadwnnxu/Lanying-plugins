@@ -15,6 +15,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Remove
 import kotlinx.coroutines.*
 
 internal data class LyricLine(val ms: Int, val text: String)
@@ -100,6 +104,10 @@ internal fun Lyrics(s: MusicSession, song: Song, wide: Boolean) {
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(if (lines.isEmpty()) status else "歌词", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+        if (lines.isNotEmpty()) {
+            IconButton({ s.resizeLyrics(-2) }, enabled = s.lyricSize > -4) { Icon(Icons.Rounded.Remove, "缩小歌词") }
+            IconButton({ s.resizeLyrics(2) }, enabled = s.lyricSize < 8) { Icon(Icons.Rounded.Add, "放大歌词") }
+        }
         TextButton({
             try { picker.launch(arrayOf("*/*")) }
             catch (_: android.content.ActivityNotFoundException) { s.error = "设备没有文件选择器" }
@@ -107,9 +115,10 @@ internal fun Lyrics(s: MusicSession, song: Song, wide: Boolean) {
     }
     if (lines.isEmpty()) return
     val list = rememberLazyListState()
+    val font = (if (wide) 24 else 16) + s.lyricSize
     val active = activeLine(lines, s.position)
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val middle = (maxHeight / 2 - 26.dp).coerceAtLeast(0.dp)
+        val middle = (maxHeight / 2 - (16 + font / 2).dp).coerceAtLeast(0.dp)
         LaunchedEffect(active, lines, middle) {
             if (active >= 0) list.animateScrollToItem(active)
         }
@@ -119,6 +128,7 @@ internal fun Lyrics(s: MusicSession, song: Song, wide: Boolean) {
                 Text(line.text, Modifier.fillMaxWidth().clickable(enabled = s.ready && line.ms >= 0) { s.seek(line.ms) }
                     .padding(vertical = 12.dp), textAlign = if (wide) TextAlign.Start else TextAlign.Center,
                     style = if (wide) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.titleMedium,
+                    fontSize = font.sp, lineHeight = (font + 8).sp,
                     fontWeight = if (highlighted) FontWeight.Bold else FontWeight.Normal,
                     color = if (highlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(.58f))
             }
