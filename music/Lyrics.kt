@@ -23,6 +23,8 @@ import kotlinx.coroutines.*
 
 internal data class LyricLine(val ms: Int, val text: String)
 private val stamp = Regex("""\[(\d{1,3}):([0-5]\d)(?:[.:](\d{1,3}))?]""")
+private val lineTime = Regex("""^\[(\d{1,9}),\d{1,9}]""")
+private val wordTime = Regex("""\(\d{1,9},\d{1,9}(?:,\d{1,9})?\)""")
 private val offset = Regex("""(?i)\[offset:([+-]?\d+)]""")
 
 private fun encodedLyric(text: String): Boolean {
@@ -41,6 +43,12 @@ internal fun lyricLines(raw: String): List<LyricLine> {
     val shift = offset.find(raw)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(-600000, 600000) ?: 0
     val lines = raw.take(120000).lineSequence().map { it.trim().removePrefix("\uFEFF") }.filter { it.isNotEmpty() && !encodedLyric(it.replace(stamp, "")) }.take(4000).toList()
     val timed = lines.flatMap { line ->
+        val start = lineTime.find(line)
+        if (start != null) {
+            val text = line.substring(start.value.length).replace(wordTime, "").trim().take(500)
+            if (text.isBlank() || encodedLyric(text)) return@flatMap emptyList()
+            return@flatMap listOf(LyricLine((start.groupValues[1].toInt() + shift).coerceAtLeast(0), text))
+        }
         val words = line.replace(stamp, "").trim().take(500)
         if (words.isBlank()) emptyList() else stamp.findAll(line).take(30).map {
             val (min, sec, frac) = it.destructured
@@ -89,21 +97,26 @@ internal fun Lyrics(s: MusicSession, song: Song, wide: Boolean) {
             catch (_: Exception) { s.error = "无法读取歌词，请选择 UTF-8 格式的 LRC 或文本文件。" }
         }
     }
-    LaunchedEffect(song.url, revision) {
+    LaunchedEffect(song.url, song.identifiers, revision) {
+        status = "正在加载歌词…"
         try {
             val saved = withContext(Dispatchers.IO) { if (file.isFile) file.readText() else null }
             val local = withContext(Dispatchers.Default) { saved?.let(::lyricLines) }
             if (!local.isNullOrEmpty()) lines = local
+            else if (song.platform == null) status = "暂无歌词"
             else {
                 val raw = s.lyrics(song)
                 lines = withContext(Dispatchers.Default) { lyricLines(raw) }
+                status = if (raw.isBlank()) "音源未返回歌词" else "歌词格式无法识别"
             }
-            status = "暂无歌词"
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { status = "歌词加载失败" }
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(if (lines.isEmpty()) status else "歌词", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+        if (lines.isEmpty() && song.platform != null && status != "正在加载歌词…") {
+            TextButton({ revision++ }) { Text("重试") }
+        }
         if (lines.isNotEmpty()) {
             IconButton({ s.resizeLyrics(-2) }, enabled = s.lyricSize > -4) { Icon(Icons.Rounded.Remove, "缩小歌词") }
             IconButton({ s.resizeLyrics(2) }, enabled = s.lyricSize < 8) { Icon(Icons.Rounded.Add, "放大歌词") }

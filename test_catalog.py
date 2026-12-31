@@ -36,6 +36,25 @@ class CatalogTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             build(self.root)
 
+    def test_versions_advance_per_abi(self):
+        def use(abi, version):
+            name = f"music-{abi}.koreplugin"
+            shutil.copy(Path("market/packages/music") / version / abi / name, self.folder)
+
+        use(ABIS[0], "1.4.9")
+        use(ABIS[1], "1.4.1")
+        stage(self.root, "music", self.folder)
+        use(ABIS[1], "1.4.8")
+        data = stage(self.root, "music", self.folder)
+        versions = next(e["versions"] for e in data["entries"] if e["id"] == "music")
+        self.assertEqual({(ABIS[0], "1.4.9"), (ABIS[1], "1.4.1"), (ABIS[1], "1.4.8")},
+                         {(v["abi"], v["version"]) for v in versions})
+        with self.assertRaisesRegex(ValueError, "increase"):
+            stage(self.root, "music", self.folder)
+        use(ABIS[0], "1.4.8")
+        with self.assertRaisesRegex(ValueError, "decrease"):
+            stage(self.root, "music", self.folder)
+
     def test_tampering_and_partial_batches(self):
         path = self.folder / "music-armeabi-v7a.koreplugin"
         with ZipFile(path) as archive:
