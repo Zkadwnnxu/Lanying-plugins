@@ -94,11 +94,12 @@ class PluginEntry : MobileExtension {
                             Icon(Icons.Rounded.MusicNote, "展开音乐控制")
                         }
                     } else Surface(onClick = { ctx.openTab("music.main") }, shape = RoundedCornerShape(24.dp),
-                        shadowElevation = 6.dp, modifier = Modifier.widthIn(max = 280.dp)) {
+                        shadowElevation = 6.dp, modifier = Modifier.widthIn(max = 328.dp)) {
                         Row(Modifier.height(52.dp).padding(start = 8.dp, end = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                             Cover(song, Modifier.size(32.dp))
                             Text(song.title, Modifier.weight(1f).padding(horizontal = 6.dp),
                                 maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+                            IconButton({ interaction++; s.skip(-1) }) { Icon(Icons.Rounded.SkipPrevious, "上一首") }
                             PlayButton(s) { interaction++ }
                             IconButton({ interaction++; s.skip(1) }) { Icon(Icons.Rounded.SkipNext, "下一首") }
                             IconButton(s::stop) { Icon(Icons.Rounded.Close, "停止") }
@@ -224,7 +225,6 @@ private fun MusicBar(s: MusicSession, song: Song, queue: () -> Unit) {
         shadowElevation = 7.dp) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val wide = maxWidth >= 822.dp
-            val tiny = maxWidth < 410.dp
             val length = s.duration.takeIf { it > 0 } ?: song.duration
             Box(Modifier.fillMaxWidth().padding(horizontal = 20.dp).zIndex(1f)) { SeekBar(s, compact = true) }
             if (wide) Row(Modifier.align(Alignment.TopEnd).padding(end = 24.dp, top = 15.dp)) {
@@ -259,9 +259,8 @@ private fun MusicBar(s: MusicSession, song: Song, queue: () -> Unit) {
                             Icon(Icons.Rounded.SmartDisplay, "MV", Modifier.size(20.dp), tint = accent)
                         }
                     }
-                    if (!wide) QualityMenu(s, compact = true, tint = accent)
                     if (wide) PlaybackMode(s, Modifier.width(40.dp))
-                    if (!tiny) IconButton({ s.skip(-1) }) { Icon(Icons.Rounded.SkipPrevious, "上一首", Modifier.size(21.dp)) }
+                    IconButton({ s.skip(-1) }) { Icon(Icons.Rounded.SkipPrevious, "上一首", Modifier.size(21.dp)) }
                     Box(Modifier.shadow(6.dp, CircleShape)) { PlayButton(s) }
                     IconButton({ s.skip(1) }) { Icon(Icons.Rounded.SkipNext, "下一首", Modifier.size(21.dp)) }
                     if (wide) {
@@ -283,25 +282,26 @@ private fun MusicBar(s: MusicSession, song: Song, queue: () -> Unit) {
                             }
                             IconButton(queue, Modifier.width(40.dp)) { Icon(Icons.AutoMirrored.Rounded.QueueMusic, "播放队列", Modifier.size(20.dp)) }
                         }
-                    } else Box {
+                    } else QualityMenu(s, trigger = { badge, openQuality ->
                         IconButton({ menu = true }) { Icon(Icons.Rounded.MoreVert, "更多播放选项") }
                         DropdownMenu(menu, { menu = false }) {
+                            DropdownMenuItem(text = { Text("切换音质") }, trailingIcon = { Text(badge) },
+                                enabled = s.ready && !s.switchingQuality,
+                                onClick = { menu = false; openQuality() })
                             DownloadButton(s, song, menuItem = true, afterLaunch = { menu = false })
-                            listOfNotNull(if (tiny) "上一首" else null, "歌词与音质", if (mv) "MV" else null,
+                            listOfNotNull("歌词", if (mv) "MV" else null,
                                 "评论", "倍速与升降调", "播放队列", "切换播放模式").forEach { title ->
                                 DropdownMenuItem(text = { Text(title) }, onClick = {
                                     menu = false
                                     when (title) {
-                                        "上一首" -> s.skip(-1)
                                         "播放队列" -> queue()
                                         "切换播放模式" -> s.cycle()
-                                        "歌词与音质" -> panel = "歌词"
                                         else -> panel = title
                                     }
                                 })
                             }
                         }
-                    }
+                    })
                 }
             }
         }
@@ -536,7 +536,10 @@ private fun TierIcon(key: String, tint: Color) {
 }
 
 @Composable
-private fun QualityMenu(s: MusicSession, compact: Boolean = false, tint: Color = MaterialTheme.colorScheme.primary) {
+private fun QualityMenu(
+    s: MusicSession, compact: Boolean = false, tint: Color = MaterialTheme.colorScheme.primary,
+    trigger: (@Composable (String, () -> Unit) -> Unit)? = null
+) {
     val song = s.song
     val history = song?.let { s.tiers(it) } ?: TrackTiers()
     val choices = history.options(remember(song) { song?.availableTiers().orEmpty() }, download = false)
@@ -553,7 +556,15 @@ private fun QualityMenu(s: MusicSession, compact: Boolean = false, tint: Color =
         }
         val active = actualTier(quality)
         val sizes = remember(s.song?.identifiers) { s.song?.tierSizes().orEmpty() }
-        Box(Modifier.height(48.dp).widthIn(min = 44.dp).clip(RoundedCornerShape(12.dp))
+        val label = active?.let(::tierBadge) ?: when {
+            quality == "未识别" -> "—"
+            quality == "无损（位深未知）" -> "无损"
+            quality.endsWith(" kbps") -> quality.removeSuffix(" kbps") + "K"
+            else -> quality
+        }
+        val badge = if (estimate != null) "≈$label" else label
+        if (trigger != null) trigger(badge) { menu = true }
+        else Box(Modifier.height(48.dp).widthIn(min = 44.dp).clip(RoundedCornerShape(12.dp))
             .clickable(enabled = !s.switchingQuality && s.ready, onClickLabel = "切换音质") { menu = true },
             contentAlignment = Alignment.Center) {
             if (s.switchingQuality) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -562,13 +573,7 @@ private fun QualityMenu(s: MusicSession, compact: Boolean = false, tint: Color =
                 if (active != null) TierIcon(active, tint)
                 else Icon(Icons.Rounded.GraphicEq, "音质", Modifier.size(15.dp), tint)
                 Spacer(Modifier.width(3.dp))
-                val label = active?.let(::tierBadge) ?: when {
-                    quality == "未识别" -> "—"
-                    quality == "无损（位深未知）" -> "无损"
-                    quality.endsWith(" kbps") -> quality.removeSuffix(" kbps") + "K"
-                    else -> quality
-                }
-                Text(if (estimate != null) "≈$label" else label,
+                Text(badge,
                     color = tint, fontSize = if (compact) 10.sp else 11.sp, lineHeight = 14.sp,
                     maxLines = 1, fontWeight = FontWeight.Bold)
             }

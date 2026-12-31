@@ -6,6 +6,8 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -264,6 +266,7 @@ function poll() { return result === null ? pending.shift() || null : result; }
 function inspect(text, meta, track) {
   const setup = `
     self.window = self;
+    $LYRIC_READER
     const track = ` + JSON.stringify(track) + `;
     const calls = new Map();
     let sequence = 0;
@@ -324,7 +327,7 @@ function inspect(text, meta, track) {
               if (track.action === 'lyric') {
                 if (!config || !config.actions.includes('lyric')) return postMessage({lyric:''});
                 const value = await listeners.get('request')({source, action:'lyric', info:{musicInfo:track.musicInfo}});
-                return postMessage({lyric:typeof value === 'string' ? value : value?.lyric || value?.lrc || ''});
+                return postMessage({lyric:lyricText(value)});
               }
               if (!config || !config.actions.includes('musicUrl') || (track.allowed?.length && !quality.includes(type))) throw Error();
               const info = {type, musicInfo:track.musicInfo};
@@ -379,11 +382,36 @@ internal val providerCrypto by lazy {
     java.util.zip.GZIPInputStream(java.io.ByteArrayInputStream(bytes)).bufferedReader().use { it.readText() }
 }
 
+// A worker can reply immediately after startup or a network response. Keep the
+// original 80 ms cadence for slow workers and for non-media jobs.
+internal suspend fun awaitWorkerMessage(media: Boolean, poll: suspend (Long) -> String): String {
+    var wait = if (media) 10L else 80L
+    while (true) {
+        val message = poll(wait)
+        if (message != "null") return message
+        wait = when (wait) {
+            10L -> 20L
+            20L -> 50L
+            else -> 80L
+        }
+    }
+}
+
+// Build the large script argument while the WebView loads its isolated page.
+// Both operations belong to the caller's timeout and cancellation scope.
+internal suspend fun workerInvocation(
+    text: String, track: JSONObject?, provider: Boolean, loadPage: suspend () -> Unit
+): String = coroutineScope {
+    val invocation = async(Dispatchers.Default) {
+        val meta = if (provider) JSONObject().put("crypto", providerCrypto) else metadata(text)
+        "inspect(" + JSONObject.quote(text) + "," + meta + "," + track + ")"
+    }
+    loadPage()
+    invocation.await()
+}
+
 internal suspend fun runWorker(context: Context, text: String, track: JSONObject?, onOptions: (List<String>, String) -> Unit = { _, _ -> }, provider: Boolean = false): String =
     withContext(Dispatchers.Main) {
-        val meta = if (!provider) metadata(text) else withContext(Dispatchers.IO) {
-            JSONObject().put("crypto", providerCrypto)
-        }
         val view = WebView(context)
         try {
             view.settings.apply {
@@ -393,26 +421,31 @@ internal suspend fun runWorker(context: Context, text: String, track: JSONObject
                 javaScriptEnabled = true
             }
             val ids = withTimeoutOrNull(if (track == null) 6000L else 40000L) {
-                suspendCancellableCoroutine { ready ->
-                    view.webViewClient = object : WebViewClient() {
-                        override fun onPageFinished(view: WebView, url: String) {
-                            if (ready.isActive) ready.resume(Unit)
+                val invocation = workerInvocation(text, track, provider) {
+                    suspendCancellableCoroutine<Unit> { ready ->
+                        view.webViewClient = object : WebViewClient() {
+                            override fun onPageFinished(view: WebView, url: String) {
+                                if (ready.isActive) ready.resume(Unit)
+                            }
                         }
+                        val page = if (provider) PROVIDER_BOOT else BOOT
+                        view.loadData(Base64.encodeToString(page.toByteArray(), Base64.NO_WRAP), "text/html", "base64")
                     }
-                    view.loadData(Base64.encodeToString((if (provider) PROVIDER_BOOT else BOOT).toByteArray(), Base64.NO_WRAP), "text/html", "base64")
                 }
-                view.evaluateJavascript("inspect(" + JSONObject.quote(text) + "," + meta + "," + track + ")", null)
+                view.evaluateJavascript(invocation, null)
                 var value = "null"
                 val media = track != null && (if (provider) track.optString("action") == "play" else track.optString("action") != "lyric")
                 val requests = ScriptRequests(media)
                 val failures = requests.failures
                 val probeQuality = mutableMapOf<String, String>()
                 while (value == "null") {
-                    delay(80)
-                    value = suspendCancellableCoroutine { pending ->
-                        view.evaluateJavascript("poll()") { if (pending.isActive) pending.resume(it ?: "null") }
+                    value = awaitWorkerMessage(media) { wait ->
+                        delay(wait)
+                        suspendCancellableCoroutine { pending ->
+                            view.evaluateJavascript("poll()") { if (pending.isActive) pending.resume(it ?: "null") }
+                        }
                     }
-                    if (track == null || value == "null") continue
+                    if (track == null) break
                     if (!value.startsWith("{")) throw ScriptImportError("音源执行失败，请检查脚本兼容性。")
                     val msg = JSONObject(value)
                     if (!provider && track.optString("action") == "lyric" && msg.has("lyric")) break
@@ -437,14 +470,15 @@ internal suspend fun runWorker(context: Context, text: String, track: JSONObject
                         value = withContext(Dispatchers.IO) { checkedPlaybackUrl(scriptEndpoint(url)) }
                         break
                     }
-                    val reply = withContext(Dispatchers.IO) {
-                        requests.execute(msg) {
+                    val callback = withContext(Dispatchers.IO) {
+                        val reply = requests.execute(msg) {
                             if (provider) providerRequest(msg, media) else scriptRequest(msg)
                         }
+                        (reply?.remove("probeQuality") as? String)?.let { probeQuality[msg.getString("url")] = it }
+                        val response = JSONObject().put("id", msg.getInt("id")).put("reply", reply ?: JSONObject.NULL)
+                        "worker.postMessage(" + response + ")"
                     }
-                    (reply?.remove("probeQuality") as? String)?.let { probeQuality[msg.getString("url")] = it }
-                    val response = JSONObject().put("id", msg.getInt("id")).put("reply", reply ?: JSONObject.NULL)
-                    view.evaluateJavascript("worker.postMessage(" + response + ")", null)
+                    view.evaluateJavascript(callback, null)
                     value = "null"
                 }
                 value

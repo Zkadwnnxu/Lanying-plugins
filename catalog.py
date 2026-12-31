@@ -42,7 +42,6 @@ def stage(root, plugin, folder):
     entry = next((e for e in entries if e["id"] == plugin and e["kind"] == "plugin"), None)
     if not entry or not re.fullmatch("[a-z][a-z0-9_-]{0,39}", plugin):
         raise ValueError("Unknown plugin")
-    version = None
     pending = []
     for abi in ABIS:
         src = folder / f"{plugin}-{abi}.koreplugin"
@@ -50,16 +49,22 @@ def stage(root, plugin, folder):
             m = verified_manifest(archive)
         if m["pluginId"] != plugin or m["abis"] != [abi]:
             raise ValueError("Wrong plugin or ABI")
-        version = version or m["pluginVersion"]
-        if version != m["pluginVersion"] or not re.fullmatch(r"[0-9]+(?:[.][0-9]+){2}", version):
-            raise ValueError("Inconsistent version")
-        if any(tuple(map(int, version.split("."))) <= tuple(map(int, v["version"].split(".")))
-               for v in entry["versions"]):
-            raise ValueError("Version must increase")
+        version = m["pluginVersion"]
+        if not re.fullmatch(r"[0-9]+(?:[.][0-9]+){2}", version):
+            raise ValueError("Invalid version")
+        # The TV and phone releases can advance independently.
+        prior = [tuple(map(int, v["version"].split("."))) for v in entry["versions"] if v["abi"] == abi]
+        current = tuple(map(int, version.split(".")))
+        if prior and current < max(prior):
+            raise ValueError("Version must not decrease")
+        if prior and current == max(prior):
+            continue
         dest = root / "packages" / plugin / version / abi / src.name
         if dest.exists():
             raise FileExistsError(dest)
         pending.append((src, dest))
+    if not pending:
+        raise ValueError("Version must increase")
     created = []
     try:
         for src, dest in pending:

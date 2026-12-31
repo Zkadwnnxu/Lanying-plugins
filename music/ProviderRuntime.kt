@@ -1,7 +1,20 @@
 package com.github.tvbox.osc.mobile.ext.music
 
 
+internal const val LYRIC_READER = """
+function lyricText(value,depth=0){
+  if(typeof value==="string") return value.trim() ? value.slice(0,120000) : "";
+  if(!value || depth>=4) return "";
+  for(const key of ["rawLrc","lrc","lyric","lyrics","lrcContent","lyricText","data"]){
+    const text=lyricText(value[key],depth+1);
+    if(text) return text;
+  }
+  return "";
+}
+"""
+
 private const val PROVIDER_SCRIPT = """
+$LYRIC_READER
 async function invoke(job) {
  const calls=new Map(), cache=new Map(), inflated=new Map();
  let seq=0;
@@ -123,11 +136,8 @@ async function invoke(job) {
   }
   case "lyrics":{
     if(!caps.lyrics)return {lyric:""};
-    const l=h?await h.lyrics.get({entity},sdk):await plugin.getLyric(entity);
-    const candidates=[l,l?.rawLrc,l?.lrc,l?.lyric,l?.lyrics,l?.data];
-    const lyric=candidates.flatMap(x=>[x,x?.rawLrc,x?.lyric,x?.lrc,x?.lrc?.lyric])
-      .find(x=>typeof x==="string"&&x.trim());
-    return {lyric:lyric||""};
+    const l=h?.lyrics?.get?await h.lyrics.get({entity},sdk):await plugin.getLyric(entity);
+    return {lyric:lyricText(l)};
   }
   case "play":{
     const qualities=Object.keys(entity.qualities||{});
